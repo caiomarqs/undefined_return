@@ -24,4 +24,8 @@ export const copy = {
     hintDraw: 'Draw on the water',
     hintAgain: 'Call another universe',
   },
+  // #515
+  actions: {
+    world: 'Universe. Use the arrow keys to choose a letter or an object, and Enter or Space to tap it.',
+  },
 } as const;
