@@ -13,6 +13,8 @@ export const copy = {
   gesture: {
     title: 'undefined_return()',
     hint: 'Hold and draw to create a universe',
+    // Continua a dica, e só aparece para quem usa o teclado.
+    keys: ', or press Enter',
   },
   // #514
   world: {
