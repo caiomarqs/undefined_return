@@ -187,6 +187,8 @@ test('o traço aparece sob o dedo antes de soltar, no mar e no céu', async ({ p
     }, [x, y] as const);
   await page.mouse.move(120, 600);
   await page.mouse.down();
+  // Desenhar pede segurar: arrastar direto no vazio navega.
+  await page.waitForTimeout(450);
   for (let i = 1; i <= 12; i++) await page.mouse.move(120 + i * 20, 600 - i * 6);
   expect(await glowAt(360, 528)).toBeGreaterThan(12);
   for (let i = 1; i <= 20; i++) await page.mouse.move(360 + i * 14, 528 - i * 21);

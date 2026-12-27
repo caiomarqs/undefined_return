@@ -3,7 +3,9 @@ export const copy = {
   // #512
   shell: {
     phrase: "It's an undefined_return",
+    credit: 'Developed by',
     again: 'New universe',
+    player: 'Music player',
     previous: 'Previous track',
     play: 'Play',
     pause: 'Pause',
@@ -23,5 +25,10 @@ export const copy = {
     hintDrag: 'Drag a letter',
     hintDraw: 'Draw on the water',
     hintAgain: 'Call another universe',
+  },
+  // #515
+  actions: {
+    world:
+      'Universe. Arrow keys choose a letter or an object, Enter or Space taps it. Shift with the arrow keys looks around, plus and minus move closer or away, Home returns to the front.',
   },
 } as const;
