@@ -1,16 +1,84 @@
-/* Versão vazia, com as medidas do site antigo. O shell de verdade é a tarefa #512. */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+/* A moldura do site antigo (#512). Só o mundo dentro dela muda. */
+:root {
+  --text: #1170e1;
+  --accent: #61a8fb;
+  --focus: #85c0ff;
+  /* Da cor do fundo: não se vê no azul chapado, só abre espaço quando uma linha do mundo passa atrás. */
+  --clear: 0 0 2px #023e7d;
+  /* No iPhone, os textos saem de baixo do recorte da tela e dos cantos redondos. */
+  --top: max(1.5rem, env(safe-area-inset-top));
+  --right: max(1.5rem, env(safe-area-inset-right));
+  --bottom: max(1.5rem, env(safe-area-inset-bottom));
+  --left: max(1.5rem, env(safe-area-inset-left));
+}
+/* Com um mundo vivo tudo clareia, e o que se clica continua mais claro que o resto, como no site antigo. */
+:root.live {
+  --text: #9ecbff;
+  --accent: #cfe6ff;
+  --focus: #cfe6ff;
+}
 
 *, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; overflow: hidden; background: #023e7d; font-family: "Inter", sans-serif; }
+[hidden] { display: none !important; }
+html { background: #023e7d; line-height: 1.15; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { margin: 0; overflow: hidden; font-family: "Inter", sans-serif; }
 #world { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
-span { color: #1170e1; font-size: 0.75rem; writing-mode: vertical-rl; position: absolute; }
-.live span { color: #9ecbff; }
-span > a { color: #61a8fb; text-decoration: none; }
-.tl { top: 1.5rem; left: 1.5rem; }
-.bl { bottom: 1.5rem; left: 1.5rem; }
-.tr { top: 1.5rem; right: 1.5rem; }
-.br { bottom: 1.5rem; right: 1.5rem; }
-.controls { position: absolute; bottom: 1.5rem; left: 50%; translate: -50% 0; display: flex; flex-direction: column; align-items: center; }
-.controls > span { position: static; writing-mode: unset; font-size: 10px; }
-.music-controls { display: flex; gap: 0.5rem; margin: 0.5rem 0; }
+
+/* Os toques atravessam a moldura e chegam no mundo. Só botões e link respondem. */
+body > span, .controls {
+  position: fixed;
+  color: var(--text);
+  text-shadow: var(--clear), var(--clear);
+  transition: color 0.6s;
+  pointer-events: none;
+}
+body > span { font-size: 0.75rem; writing-mode: vertical-rl; white-space: nowrap; }
+.tl { top: var(--top); left: var(--left); }
+.bl { bottom: var(--bottom); left: var(--left); }
+.tr { top: var(--top); right: var(--right); }
+.br { bottom: var(--bottom); right: var(--right); }
+/* O mundo guarda 200 px para cada canto: fuso longo fica do tamanho do texto do player. */
+.br.long { font-size: 10px; }
+
+.controls {
+  bottom: var(--bottom);
+  left: 50%;
+  translate: -50% 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-size: 10px;
+  white-space: nowrap;
+}
+/* A linha existe mesmo sem dica, para o player nunca sair do lugar. */
+#hint { min-height: 1.15em; font-weight: 700; }
+#phrase, #hint { transition: opacity 0.3s, color 0.6s; }
+.swapping { opacity: 0; }
+
+a, button { color: var(--accent); pointer-events: auto; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+a { position: relative; text-decoration: none; }
+a::after { content: ""; position: absolute; inset: 0 -15px; }
+button { min-width: 44px; height: 44px; padding: 0; border: 0; background: none; font: inherit; text-shadow: inherit; cursor: pointer; transition: color 0.6s; }
+/* Mais uma linha de texto da coluna, com o mesmo respiro das outras. */
+#again { margin-bottom: -5px; padding: 0 0.75rem; border-radius: 14px; }
+
+/* Desenhos de 18 px no lugar antigo, cada um dentro de uma área de toque de 44 px que não invade a do lado. */
+.music-controls { display: flex; margin: calc(0.5rem - 13px) 0 calc(0.5rem - 13px + 3.4px); }
+.music-controls button { display: flex; align-items: center; justify-content: center; }
+#prev { justify-content: flex-end; }
+#next { justify-content: flex-start; }
+svg { width: 18px; height: 18px; fill: var(--text); filter: drop-shadow(var(--clear)); transition: fill 0.6s; }
+#prev svg { margin-right: -1px; }
+#next svg { margin-left: -1px; }
+
+@media (hover: hover) {
+  a:hover, #again:hover { color: var(--focus); text-decoration: underline; text-underline-offset: 3px; }
+  button:hover svg { fill: var(--focus); }
+}
+a:focus-visible, button:focus-visible svg { outline: 1px solid var(--focus); outline-offset: 4px; border-radius: 2px; }
+#again:focus-visible { outline: 1px solid var(--focus); outline-offset: -8px; }
+.music-controls button:focus-visible { outline: none; }
+
+/* Celular pequeno deitado: os dois textos do mesmo lado precisam caber na altura. */
+@media (max-height: 340px) { body > span { font-size: 10px; } }
+@media (prefers-reduced-motion: reduce) { body *, body *::after { transition: none !important; } }

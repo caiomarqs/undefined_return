@@ -3,7 +3,9 @@ export const copy = {
   // #512
   shell: {
     phrase: "It's an undefined_return",
+    credit: 'Developed by',
     again: 'New universe',
+    player: 'Music player',
     previous: 'Previous track',
     play: 'Play',
     pause: 'Pause',
