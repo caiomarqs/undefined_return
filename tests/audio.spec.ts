@@ -171,7 +171,13 @@ test.describe('player', () => {
     await sounding(page);
     expect(new Set(requested).size).toBe(1);
     expect(requested[0]).toBe(await page.evaluate(() => window.__site!.audio.current));
-    await page.evaluate(() => (window.__element.currentTime = 40));
+    // Por software, o mundo sai a um quadro por segundo. Sem ele, o áudio anda em tempo real.
+    await page.evaluate(() => {
+      const { stage, audio } = window.__site!;
+      stage.stop();
+      setInterval(() => audio.update(1 / 60), 1000 / 60);
+      window.__element.currentTime = 40;
+    });
     await page.waitForFunction(() => window.__site!.audio.levels.mid > 0.4 && window.__site!.audio.levels.level > 0.4);
 
     await page.evaluate(() => window.__site!.audio.toggle());
