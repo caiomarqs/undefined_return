@@ -92,6 +92,12 @@ export interface Space extends Piece {
   /** 16 posições. O `resize` altera os itens no lugar, sem trocar o array. */
   layout: { x: number; z: number; scale: number }[];
   resize(w: number, h: number): void;
+  /** Gira em volta do mundo. Frações da altura da tela que o dedo andou; a peça cuida da inércia. */
+  orbit(dx: number, dy: number): void;
+  /** Aproxima (positivo) ou afasta (negativo). 1 é um passo confortável da roda do mouse. */
+  zoom(amount: number): void;
+  /** Volta devagar ao enquadramento em que a palavra se lê de frente. */
+  recenter(): void;
 }
 
 export interface Matter extends Piece {
@@ -132,7 +138,7 @@ export interface GestureScreen {
   dispose(): void;
 }
 
-export type ActionKind = 'tap' | 'drag' | 'draw';
+export type ActionKind = 'tap' | 'drag' | 'draw' | 'move';
 
 export interface Actions {
   dispose(): void;

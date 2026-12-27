@@ -665,6 +665,10 @@ export const createSpace: CreateSpace = ({ scene, camera, renderer, rng: worldRn
     horizonColor,
     moonDirection,
     layout,
+    // A câmera livre chega com o novo visual, na próxima versão desta peça.
+    orbit() {},
+    zoom() {},
+    recenter() {},
     resize(w, h) {
       size.set(w, h);
       reframe();

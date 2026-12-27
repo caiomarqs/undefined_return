@@ -28,7 +28,7 @@ function setup({ seed = 1, energy = 0.5, reducedMotion = false, width = WIDTH, h
         horizonColor: new Color(0x023e7d),
         moonDirection: new Vector3(0.3, 0.35, -0.9).normalize(),
         layout: [],
-        resize() {},
+        resize() {}, orbit() {}, zoom() {}, recenter() {},
         update() {},
         dispose() {},
       },

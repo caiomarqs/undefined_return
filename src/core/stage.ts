@@ -46,12 +46,13 @@ export function createStage(canvas: HTMLCanvasElement, options: { adaptive: bool
       renderer.setAnimationLoop((now: number) => {
         const elapsed = last === 0 ? 1 / 60 : (now - last) / 1000;
         last = now;
+        // Mudar o pixel ratio apaga a tela. Só pode ser antes de desenhar, senão o quadro sai vazio e pisca.
+        if (options.adaptive) {
+          const ratio = quality.sample(elapsed);
+          if (ratio !== renderer.getPixelRatio()) renderer.setPixelRatio(ratio);
+        }
         tick(Math.min(elapsed, MAX_DT));
         renderer.render(scene, camera);
-        if (!options.adaptive) return;
-        const before = renderer.getPixelRatio();
-        const ratio = quality.sample(elapsed);
-        if (ratio !== before) renderer.setPixelRatio(ratio);
       });
     },
     stop: () => renderer.setAnimationLoop(null),

@@ -47,8 +47,11 @@ No console, `__piece` tem o mundo, `advance(segundos)` e `rebuild(semente)`.
 
 Testes unitários ficam ao lado do arquivo, em `*.test.ts`. Testes no navegador ficam em `tests/<peça>.spec.ts`.
 
-## Cor e luz
+## Cor, luz e câmera
+
+Estão em [`estilo.md`](estilo.md). O que é regra de encaixe:
 
 - O renderer não usa tone mapping, e a saída é sRGB. Um `ShaderMaterial` calcula em espaço linear e termina com `#include <colorspace_fragment>`.
-- `space` define `scene.fog` na cor de `horizonColor`. Materiais prontos do three.js já obedecem à neblina; o mar mistura a cor por conta própria.
-- Tudo mora no azul do site: fundo `#023E7D`, letras `#3597FF`, realce `#85C0FF`, brilho máximo quase branco `#CFE6FF`. Nada de outra matiz.
+- `space` define `scene.fog` na cor de `horizonColor`, que é o fundo do site.
+- `space.moonDirection` continua no contrato como direção de luz, mesmo sem lua desenhada.
+- `space` é dono da câmera. As outras peças leem a câmera a cada quadro e não guardam a posição dela.
