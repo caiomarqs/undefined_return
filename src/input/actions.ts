@@ -299,9 +299,8 @@ export const createActions: CreateActions = ({ element, world, onAction }) => {
     const { x, y, touch } = press;
     placeRing(x, y, touch ? TOUCH_RING : RING / 2);
     ring.style.transition = '';
-    if (!calm.matches) {
-      ring.animate([{ scale: 1.5, opacity: 0 }, { scale: 1, opacity: 1 }], { duration: 140, easing: 'ease-out' });
-    }
+    // Fecha no ponto, sem surgir do transparente: num aparelho lento o sinal precisa estar lá já no primeiro quadro.
+    if (!calm.matches) ring.animate([{ scale: 1.5 }, { scale: 1 }], { duration: 140, easing: 'ease-out' });
     element.style.cursor = 'crosshair';
     // Sem um toque anterior na página, o navegador recusa e reclama no console.
     if (touch && navigator.userActivation?.hasBeenActive) navigator.vibrate?.(12);
