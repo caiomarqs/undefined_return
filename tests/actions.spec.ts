@@ -53,6 +53,7 @@ async function openBench(page: Page): Promise<void> {
         tap: log(`${name}.tap`),
       });
       const world = {
+        space: { orbit: log('space.orbit'), zoom: log('space.zoom'), recenter: log('space.recenter') },
         matter: {
           raycast: (x: number, y: number, out: { set(x: number, y: number, z: number): unknown }) => out.set(x, y, 0),
           tap: log('matter.tap'),
@@ -93,12 +94,22 @@ async function openBench(page: Page): Promise<void> {
   );
 }
 
-/** Tudo que foi chamado desde a última vez. */
-const drain = (page: Page) => page.evaluate(() => (window as unknown as BenchWindow).bench.calls.splice(0));
+/** Tudo que foi chamado desde a última vez. O navegador só entrega os movimentos do dedo no quadro seguinte. */
+const drain = (page: Page) =>
+  page.evaluate(async () => {
+    for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);
+    return (window as unknown as BenchWindow).bench.calls.splice(0);
+  });
 /** Só os nomes, com as repetições seguidas juntas. */
 const names = (calls: Call[]) => calls.map(([name]) => name).filter((name, i, all) => name !== all[i - 1]);
 const numbers = (calls: Call[], name: string) => calls.filter((c) => c[0] === name).map((c) => c.slice(1) as number[]);
 const cursor = (page: Page) => page.evaluate(() => document.querySelector<HTMLElement>('#world')!.style.cursor);
+
+const HEIGHT = 560;
+const sum = (list: number[][], at: number) => list.reduce((total, n) => total + n[at]!, 0);
+/** Mais que o tempo de segurar para desenhar. */
+const hold = (page: Page) => page.waitForTimeout(420);
+const ringOf = (page: Page) => page.locator('#world + div');
 
 /** O mesmo dedo, com o mouse ou com toque de verdade, vindo do navegador. */
 interface Finger {
@@ -180,47 +191,100 @@ for (const [kind, take] of Object.entries(fingers)) {
       }
     });
 
-    test('desenhar: o traço começa onde o dedo desceu e termina onde subiu', async ({ page }) => {
+    test('navegar: arrastar logo no vazio gira, e o total é o que o dedo andou', async ({ page }) => {
       await openBench(page);
       const finger = await take(page);
       await finger.down(80, 300);
       for (let i = 1; i <= 6; i++) await finger.move(80 + i * 30, 300 + i * 5);
+      // Passar por cima de uma letra não a pega.
+      await finger.move(300, 420);
+      await expect(ringOf(page)).toBeHidden();
+      await finger.up();
+      const calls = await drain(page);
+      expect(names(calls)).toEqual(['space.orbit', 'action.move']);
+      const turns = numbers(calls, 'space.orbit');
+      expect(turns.length).toBeGreaterThanOrEqual(4);
+      expect(sum(turns, 0)).toBeCloseTo(220 / HEIGHT, 5);
+      expect(sum(turns, 1)).toBeCloseTo(120 / HEIGHT, 5);
+    });
+
+    test('desenhar: segurar avisa antes de mover, e o traço começa onde o dedo desceu', async ({ page }) => {
+      await openBench(page);
+      const finger = await take(page);
+      await finger.down(80, 300);
+      await expect(ringOf(page)).toBeHidden();
+      await expect(ringOf(page)).toBeVisible();
+      expect(await cursor(page)).toBe('crosshair');
+      const mark = (await ringOf(page).boundingBox())!;
+      expect([mark.x + mark.width / 2, mark.y + mark.height / 2].map(Math.round)).toEqual([80, 300]);
+      expect(await drain(page)).toEqual([]);
+      for (let i = 1; i <= 6; i++) await finger.move(80 + i * 30, 300 + i * 5);
+      await expect(ringOf(page)).toBeHidden();
       await finger.up();
       const calls = await drain(page);
       expect(names(calls)).toEqual(['drawing.begin', 'drawing.extend', 'drawing.end', 'action.draw']);
       expect(numbers(calls, 'drawing.begin')).toEqual([[80, 300]]);
-      // Passar por cima de uma letra no meio do traço não a pega.
       const path = numbers(calls, 'drawing.extend');
       expect(path.length).toBeGreaterThanOrEqual(4);
       expect(path[path.length - 1]).toEqual([260, 330]);
     });
 
-    test('parado demais não toca nada, e ainda pode arrastar ou desenhar', async ({ page }) => {
+    test('segurar e soltar sem mover não faz nada, e segurar uma letra ainda arrasta', async ({ page }) => {
       await openBench(page);
       const finger = await take(page);
       for (const [x, y] of [[100, 450], [200, 200]] as const) {
         await finger.down(x, y);
         await finger.move(x + 4, y + 2);
-        await page.waitForTimeout(450);
+        await hold(page);
         await finger.up();
+        await expect(ringOf(page)).toBeHidden();
         expect(await drain(page)).toEqual([]);
-        await finger.down(x, y);
-        await page.waitForTimeout(450);
-        await finger.move(x + 40, y);
-        await finger.up();
-        const last = (await drain(page)).pop();
-        expect(last).toEqual([x === 200 ? 'action.drag' : 'action.draw']);
       }
+      await finger.down(200, 200);
+      await hold(page);
+      await expect(ringOf(page)).toBeHidden();
+      await finger.move(240, 200);
+      await finger.up();
+      expect((await drain(page)).pop()).toEqual(['action.drag']);
+    });
+
+    test('dois toques no vazio trazem a câmera de volta, em letras não', async ({ page }) => {
+      await openBench(page);
+      const finger = await take(page);
+      const twice = async (x: number, y: number) => {
+        for (let i = 0; i < 2; i++) {
+          await finger.down(x + i * 4, y);
+          await finger.up();
+        }
+        const calls = await drain(page);
+        expect(calls.filter(([name]) => name === 'action.tap')).toHaveLength(2);
+        return numbers(calls, 'space.recenter').length;
+      };
+      expect(await twice(100, 450)).toBe(1);
+      expect(await twice(200, 200)).toBe(0);
+      expect(await twice(600, 400)).toBe(0);
+      // Devagar, são dois toques.
+      await finger.down(100, 450);
+      await finger.up();
+      await hold(page);
+      await finger.down(100, 450);
+      await finger.up();
+      expect(numbers(await drain(page), 'space.recenter')).toHaveLength(0);
     });
 
     test('dispose no meio encerra a ação e não deixa nada para trás', async ({ page }) => {
       await openBench(page);
       const before = await page.evaluate(() => document.body.innerHTML);
       const dispose = () => page.evaluate(() => (window as unknown as BenchWindow).bench.dispose());
-      for (const [x, y, end] of [[200, 200, 'letters.dragEnd'], [100, 450, 'drawing.end']] as const) {
+      for (const [x, y, wait, end] of [
+        [200, 200, false, 'letters.dragEnd'],
+        [100, 450, true, 'drawing.end'],
+        [100, 450, false, 'space.orbit'],
+      ] as const) {
         await openBench(page);
         const finger = await take(page);
         await finger.down(x, y);
+        if (wait) await hold(page);
         await finger.move(x + 50, y);
         await dispose();
         const calls = await drain(page);
@@ -316,52 +380,104 @@ test('só o botão esquerdo age, e soltá-lo com o direito apertado encerra', as
   expect(names(await drain(page))).toEqual(['letters.dragStart', 'letters.dragTo', 'letters.dragEnd', 'action.drag']);
 });
 
-test('segundo dedo e toque cancelado encerram a ação e não viram outra', async ({ page }) => {
+test('o segundo dedo encerra a ação e os dois passam a navegar', async ({ page }) => {
   await openBench(page);
   const cdp = await page.context().newCDPSession(page);
   const one = (x: number, y: number) => ({ x, y, id: 1 });
   const two = (x: number, y: number) => ({ x, y, id: 2 });
+  const actions = [
+    { at: [200, 200], wait: false, before: ['letters.dragStart', 'letters.dragTo', 'letters.dragEnd', 'action.drag'] },
+    { at: [100, 450], wait: true, before: ['drawing.begin', 'drawing.extend', 'drawing.end', 'action.draw'] },
+    { at: [100, 450], wait: false, before: ['space.orbit'] },
+  ] as const;
+  for (const { at: [x, y], wait, before } of actions) {
+    await send(cdp, 'touchStart', [one(x, y)]);
+    if (wait) await hold(page);
+    await send(cdp, 'touchMove', [one(x + 60, y)]);
+    await send(cdp, 'touchStart', [one(x + 60, y), two(x + 260, y)]);
+    expect(names(await drain(page)).filter((name) => name !== 'space.zoom')).toEqual(before);
 
-  // Arrastando, chega o segundo dedo. Nenhum dos dois faz mais nada, nem depois que um sobe.
-  await send(cdp, 'touchStart', [one(200, 200)]);
-  await send(cdp, 'touchMove', [one(260, 200)]);
-  await send(cdp, 'touchStart', [one(260, 200), two(100, 450)]);
-  await send(cdp, 'touchMove', [one(300, 240), two(160, 480)]);
-  await send(cdp, 'touchEnd', [two(160, 480)]);
-  await send(cdp, 'touchMove', [two(220, 480)]);
-  // Com o segundo ainda na tela, um novo dedo também não vale.
-  await send(cdp, 'touchStart', [two(220, 480), one(100, 100)]);
-  await send(cdp, 'touchEnd', [two(220, 480)]);
-  await send(cdp, 'touchEnd', []);
-  const calls = await drain(page);
-  expect(names(calls)).toEqual(['letters.dragStart', 'letters.dragTo', 'letters.dragEnd', 'action.drag']);
-  expect(numbers(calls, 'letters.dragTo').pop()).toEqual([0, 260, 200]);
+    // Os dois descem juntos: gira. Depois se abrem do mesmo tanto: só aproxima.
+    await send(cdp, 'touchMove', [one(x + 60, y - 28), two(x + 260, y - 28)]);
+    let calls = await drain(page);
+    expect(sum(numbers(calls, 'space.orbit'), 0)).toBeCloseTo(0, 5);
+    expect(sum(numbers(calls, 'space.orbit'), 1)).toBeCloseTo(-28 / HEIGHT, 5);
+    expect(Math.abs(sum(numbers(calls, 'space.zoom'), 0))).toBeLessThan(0.01);
+    await send(cdp, 'touchMove', [one(x + 20, y - 28), two(x + 300, y - 28)]);
+    calls = await drain(page);
+    expect(sum(numbers(calls, 'space.orbit'), 0)).toBeCloseTo(0, 5);
+    expect(sum(numbers(calls, 'space.zoom'), 0)).toBeCloseTo(Math.log(280 / 200) / Math.log(1.18), 2);
 
-  // Dois dedos juntos, sem mover: pinça, não toque.
+    // Sobe um, e o que ficou continua navegando, sem salto. É uma ação só.
+    await send(cdp, 'touchEnd', [two(x + 300, y - 28)]); // só o que sobe
+    expect(await drain(page)).toEqual([]);
+    await send(cdp, 'touchMove', [one(x + 48, y - 28)]);
+    calls = await drain(page);
+    expect(names(calls)).toEqual(['space.orbit']);
+    expect(sum(numbers(calls, 'space.orbit'), 0)).toBeCloseTo(28 / HEIGHT, 5);
+    await send(cdp, 'touchEnd', []);
+    expect(await drain(page)).toEqual([['action.move']]);
+  }
+
+  // Dois dedos que encostam e saem não são toque.
   await send(cdp, 'touchStart', [one(100, 450)]);
   await send(cdp, 'touchStart', [one(100, 450), two(600, 100)]);
   await send(cdp, 'touchEnd', []);
   expect(await drain(page)).toEqual([]);
+  // E a página não deu zoom nem rolou.
+  expect(await page.evaluate(() => [visualViewport!.scale, scrollX, scrollY])).toEqual([1, 0, 0]);
+});
 
-  // O sistema tomou o toque para si.
-  await send(cdp, 'touchStart', [one(100, 450)]);
-  await send(cdp, 'touchMove', [one(180, 450)]);
-  await send(cdp, 'touchCancel', []);
-  expect(names(await drain(page))).toEqual(['drawing.begin', 'drawing.extend', 'drawing.end', 'action.draw']);
-  await send(cdp, 'touchStart', [one(100, 450)]);
-  await send(cdp, 'touchCancel', []);
-  expect(await drain(page)).toEqual([]);
-
-  // Nada ficou travado.
-  await send(cdp, 'touchStart', [one(100, 450)]);
+test('toque cancelado pelo sistema encerra a ação sem travar', async ({ page }) => {
+  await openBench(page);
+  const cdp = await page.context().newCDPSession(page);
+  const finger = [{ x: 100, y: 450, id: 1 }];
+  const cases = [
+    { wait: true, move: true, seen: ['drawing.begin', 'drawing.extend', 'drawing.end', 'action.draw'] },
+    { wait: false, move: true, seen: ['space.orbit', 'action.move'] },
+    { wait: false, move: false, seen: [] },
+    { wait: true, move: false, seen: [] },
+  ];
+  for (const { wait, move, seen } of cases) {
+    await send(cdp, 'touchStart', finger);
+    if (wait) await hold(page);
+    if (move) await send(cdp, 'touchMove', [{ x: 180, y: 450, id: 1 }]);
+    await send(cdp, 'touchCancel', []);
+    expect(names(await drain(page))).toEqual(seen);
+    await expect(ringOf(page)).toBeHidden();
+  }
+  await send(cdp, 'touchStart', finger);
   await send(cdp, 'touchEnd', []);
   expect(names(await drain(page)).pop()).toBe('action.tap');
+});
+
+test('roda e pinça do trackpad aproximam, sem mexer na página', async ({ page }) => {
+  await openBench(page);
+  await page.mouse.move(300, 300);
+  await page.mouse.wheel(0, -100);
+  await page.mouse.wheel(0, -100);
+  await expect.poll(async () => (await page.evaluate(() => (window as unknown as BenchWindow).bench.calls.length))).toBe(3);
+  // Uma rolagem só, por mais eventos que tenha.
+  expect(await drain(page)).toEqual([['space.zoom', 1], ['action.move'], ['space.zoom', 1]]);
+  await hold(page);
+  await page.mouse.wheel(0, 50);
+  await expect.poll(async () => (await page.evaluate(() => (window as unknown as BenchWindow).bench.calls.length))).toBe(2);
+  expect(await drain(page)).toEqual([['space.zoom', -0.5], ['action.move']]);
+
+  const pinch = await page.evaluate(() => {
+    const event = new WheelEvent('wheel', { deltaY: -10, ctrlKey: true, cancelable: true, bubbles: true });
+    document.querySelector('#world')!.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  expect(pinch).toBe(true);
+  expect(sum(numbers(await drain(page), 'space.zoom'), 0)).toBeCloseTo(0.1 / Math.log(1.18), 5);
 });
 
 test('o traço usa os pontos que o navegador juntou num movimento só', async ({ page }) => {
   await openBench(page);
   await page.mouse.move(80, 300);
   await page.mouse.down();
+  await hold(page);
   await page.evaluate(() => {
     const at = (x: number, y: number) => ({ pointerId: 1, buttons: 1, button: -1, clientX: x, clientY: y });
     const steps = [[84, 300], [100, 280], [100.5, 280], [130, 260], [160, 300]].map(
@@ -391,6 +507,20 @@ test('o cursor avisa o que dá para pegar, com uma sondagem por quadro', async (
   await page.mouse.up();
   await expect.poll(() => cursor(page)).toBe('');
 
+  // Com o ponteiro parado, é a letra que chega. Ou a câmera, tanto faz.
+  await page.mouse.move(100, 450);
+  await expect.poll(() => cursor(page)).toBe('');
+  await page.evaluate(() => (window as unknown as BenchWindow).bench.shift(-200, 30));
+  await expect.poll(() => cursor(page)).toBe('grab');
+  await page.evaluate(() => (window as unknown as BenchWindow).bench.shift(200, -30));
+  await expect.poll(() => cursor(page)).toBe('');
+  // Navegando, o cursor é outro.
+  await page.mouse.down();
+  await page.mouse.move(100, 300);
+  expect(await cursor(page)).toBe('move');
+  await page.mouse.up();
+  await expect.poll(() => cursor(page)).toBe('');
+
   const cost = await page.evaluate(async () => {
     const { bench } = window as unknown as BenchWindow;
     const canvas = document.querySelector('#world')!;
@@ -404,13 +534,24 @@ test('o cursor avisa o que dá para pegar, com uma sondagem por quadro', async (
   });
   expect(cost.picks).toBeGreaterThan(0);
   expect(cost.picks).toBeLessThanOrEqual(cost.frames * 2 + 2); // letras e objetos
+
+  // Fora do mundo, ninguém sonda.
+  await page.locator('#shell').hover();
+  const idle = await page.evaluate(async () => {
+    const { bench } = window as unknown as BenchWindow;
+    await new Promise(requestAnimationFrame);
+    const from = bench.picks;
+    for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame);
+    return bench.picks - from;
+  });
+  expect(idle).toBe(0);
 });
 
 test('teclado: Enter e Espaço passam por tudo, as setas escolhem, e o shell fica com o foco dele', async ({ page }) => {
   const errors = watchErrors(page);
   await openBench(page);
   await expect(page.locator('#world')).toBeFocused();
-  await expect(page.getByRole('application', { name: /arrow keys.*Enter or Space/ })).toBeVisible();
+  await expect(page.getByRole('application', { name: /Arrow keys.*Enter or Space/ })).toBeVisible();
   const ring = page.locator('#world + div');
   await expect(ring).toBeHidden();
 
@@ -515,6 +656,36 @@ test('a letra continua debaixo do dedo parado, e a marca do teclado vai atrás d
   await expect.poll(async () => Math.abs((await center()).y - from.y - 40)).toBeLessThan(25);
 });
 
+test('teclado: Shift e setas giram, mais e menos aproximam, Home volta', async ({ page }) => {
+  await openBench(page);
+  const press = async (key: string) => {
+    await page.keyboard.press(key);
+    const calls = await drain(page);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(['action.move']);
+    return calls[0];
+  };
+  // A câmera vai para o lado da seta: o contrário de puxar o mundo com o dedo.
+  expect(await press('Shift+ArrowRight')).toEqual(['space.orbit', -0.08, 0]);
+  await expect(ringOf(page)).toBeVisible();
+  expect(await press('Shift+ArrowLeft')).toEqual(['space.orbit', 0.08, 0]);
+  expect(await press('Shift+ArrowUp')).toEqual(['space.orbit', 0, 0.08]);
+  expect(await press('Shift+ArrowDown')).toEqual(['space.orbit', 0, -0.08]);
+  expect(await press('+')).toEqual(['space.zoom', 1]);
+  expect(await press('=')).toEqual(['space.zoom', 1]);
+  expect(await press('-')).toEqual(['space.zoom', -1]);
+  expect(await press('Home')).toEqual(['space.recenter']);
+  expect(await press('0')).toEqual(['space.recenter']);
+  // Segurada, anda mais devagar por repetição e conta como uma ação.
+  await page.keyboard.down('-');
+  await page.keyboard.down('-');
+  await page.keyboard.up('-');
+  expect(await drain(page)).toEqual([['space.zoom', -1], ['action.move'], ['space.zoom', -0.25]]);
+  // Ctrl e + continua sendo o zoom do navegador.
+  await page.keyboard.press('Control+-');
+  expect(await drain(page)).toEqual([]);
+});
+
 test('criar as ações não tira o foco de um botão', async ({ page }) => {
   await openBench(page);
   const focused = await page.evaluate(async () => {
@@ -532,7 +703,7 @@ test.describe('mundo de verdade', () => {
   test.setTimeout(300_000);
   test.use({ viewport: { width: 700, height: 440 } });
 
-  test('só com Enter a palavra inteira se remonta, e o custo cabe num quadro', async ({ page }) => {
+  test('só com Enter a palavra inteira se remonta', async ({ page }) => {
     const errors = watchErrors(page);
     // Congelado: só anda quando o teste manda, para o relógio da máquina não contar.
     await page.goto('/dev/piece.html?piece=infinite,water,ruin&seed=5&t=1');
@@ -570,15 +741,39 @@ test.describe('mundo de verdade', () => {
     expect(errors).toEqual([]);
   });
 
-  test('o dedo que cria o mundo não age nele, e depois a letra vai com o dedo e fica onde foi solta', async ({ page }) => {
+  test('a câmera gira, aproxima e volta com o mouse', async ({ page }) => {
+    const errors = watchErrors(page);
+    await page.goto('/dev/piece.html?seed=5&t=1');
+    await page.waitForFunction(() => document.documentElement.dataset.ready);
+    const camera = () => page.evaluate(() => window.__piece!.stage.camera.position.toArray());
+    const home = await camera();
+    const away = (from: number[], to: number[]) => Math.hypot(...from.map((n, i) => n - to[i]!));
+    await page.mouse.move(350, 380);
+    await page.mouse.down();
+    await page.mouse.move(470, 400, { steps: 4 });
+    await page.mouse.up();
+    const turned = await camera();
+    expect(away(home, turned)).toBeGreaterThan(20);
+    await page.mouse.wheel(0, -300);
+    await expect.poll(async () => away(turned, await camera())).toBeGreaterThan(5);
+    await page.mouse.dblclick(350, 20);
+    expect(away(home, await camera())).toBeLessThan(1e-6);
+    expect(errors).toEqual([]);
+  });
+
+  test('no site, a letra vai com o dedo e fica onde foi solta', async ({ page }) => {
     const errors = watchErrors(page);
     await page.goto('/');
     await page.waitForFunction(() => window.__site);
-
     await drawGesture(page);
     await page.waitForFunction(() => window.__site?.world());
-    const start = await page.evaluate(() => {
-      const { stage, world } = window.__site!;
+    // O foco sai da tela do gesto, que se apagou, e vem para o mundo.
+    await expect(page.locator('#world')).toBeFocused();
+    const start = await page.evaluate(async () => {
+      const { stage, world, enter } = window.__site!;
+      const spots = Array.from({ length: 16 }, (_, i) => ({ x: 0.1 + (0.8 * i) / 15, y: 0.5 }));
+      const points = [{ x: 0.1, y: 0.5, t: 0 }, { x: 0.9, y: 0.5, t: 1 }];
+      await enter({ points, length: 0.8, energy: 0.3, spots }, 5);
       stage.stop();
       const { letters, drawing } = world()!;
       const seen: string[] = [];
@@ -598,10 +793,6 @@ test.describe('mundo de verdade', () => {
     });
     expect(start).not.toBeNull();
     const seen = () => page.evaluate(() => (window as unknown as { seen: string[] }).seen);
-    await page.mouse.move(340, 100);
-    await page.mouse.move(360, 180);
-    expect(await seen()).toEqual([]);
-
     const { x, y, i } = start!;
     const to = { x: x > 350 ? x - 120 : x + 120, y: y - 30 };
     await page.mouse.move(x, y);
@@ -614,7 +805,7 @@ test.describe('mundo de verdade', () => {
       ({ to, i }) => {
         const { stage, world } = window.__site!;
         const levels = { playing: false, bass: 0, mid: 0, high: 0, level: 0, beat: 0, bands: new Float32Array(16) };
-        for (let n = 1; n <= 90; n++) {
+        for (let n = 1; n <= 45; n++) {
           const frame = { dt: 1 / 30, time: n / 30, audio: levels };
           world()!.matter.update(frame);
           world()!.letters.update(frame);

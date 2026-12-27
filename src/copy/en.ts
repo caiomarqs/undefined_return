@@ -26,6 +26,7 @@ export const copy = {
   },
   // #515
   actions: {
-    world: 'Universe. Use the arrow keys to choose a letter or an object, and Enter or Space to tap it.',
+    world:
+      'Universe. Arrow keys choose a letter or an object, Enter or Space taps it. Shift with the arrow keys looks around, plus and minus move closer or away, Home returns to the front.',
   },
 } as const;
