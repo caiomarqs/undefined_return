@@ -2,17 +2,10 @@
 //
 // O contorno do R na fonte cruza a si mesmo, e a triangulação comum erra nele. Por isso a face é
 // fatiada em trapézios pela regra "nonzero", que é a mesma do desenho da fonte, e só depois cortada.
-import {
-  BufferAttribute,
-  BufferGeometry,
-  DataTexture,
-  LinearFilter,
-  RGFormat,
-  UnsignedByteType,
-  Vector2,
-} from 'three';
+import { BufferAttribute, BufferGeometry, InstancedBufferAttribute, InstancedBufferGeometry, ShapeUtils, Vector2 } from 'three';
 import type { Font } from 'three/addons/loaders/FontLoader.js';
 import type { Rng } from '../../core/contract';
+import { lineQuad } from '../lines';
 
 /** Altura da maiúscula na escala 1, conforme a convenção do `layout`. */
 export const CAP_HEIGHT = 7;
@@ -21,7 +14,7 @@ export const MIN_SHARDS = 5;
 export const MAX_SHARDS = 9;
 
 const CAP_UNITS = 1010;
-const CURVE_STEPS = 4;
+const CURVE_STEPS = 6;
 const EPS = 1e-6;
 
 // Lado de cada polígono: outra célula (>= 0) ou um destes.
@@ -36,25 +29,17 @@ interface Edge {
   bx: number;
   by: number;
   up: boolean;
-  // Normais suavizadas nas pontas a e b.
-  nax: number;
-  nay: number;
-  nbx: number;
-  nby: number;
 }
 
 interface Trapezoid {
+  /** Faixa em que está, de baixo para cima. */
+  band: number;
   y0: number;
   y1: number;
   l0: number;
   r0: number;
   l1: number;
   r1: number;
-  left: Edge;
-  right: Edge;
-  /** Trechos da base e do topo que ficam no contorno da letra. */
-  openBottom: [number, number][];
-  openTop: [number, number][];
 }
 
 interface Polygon {
@@ -69,18 +54,6 @@ interface Polygon {
   part: number;
 }
 
-/** Trecho reto de quebra entre os cacos `a` e `b`. A normal aponta de `a` para `b`. */
-export interface Cut {
-  a: number;
-  b: number;
-  ax: number;
-  ay: number;
-  bx: number;
-  by: number;
-  nx: number;
-  ny: number;
-}
-
 export interface Shard {
   /** Centro de massa, em unidades da letra na escala 1. */
   x: number;
@@ -92,11 +65,18 @@ export interface Shard {
 export interface Shattered {
   shards: Shard[];
   polygons: Polygon[];
-  cuts: Cut[];
   minX: number;
   maxX: number;
   minY: number;
   maxY: number;
+}
+
+/** Fica o lado de `nx * x + ny * y <= d`. Do outro está a célula `side`. */
+interface Plane {
+  nx: number;
+  ny: number;
+  d: number;
+  side: number;
 }
 
 const areaOf = (xs: readonly number[], ys: readonly number[]): number => {
@@ -128,43 +108,15 @@ function readEdges(contours: readonly Vector2[][]): Edge[] {
   const edges: Edge[] = [];
   for (const raw of contours) {
     const points = raw.filter((p, i) => p.distanceTo(raw[(i + 1) % raw.length]!) > EPS);
-    const n = points.length;
-    const ring = points.map((a, i) => {
-      const b = points[(i + 1) % n]!;
-      const l = a.distanceTo(b);
-      return { a, b, nx: (b.y - a.y) / l, ny: (a.x - b.x) / l };
-    });
-    ring.forEach(({ a, b, nx, ny }, i) => {
-      const before = ring[(i + n - 1) % n]!;
-      const after = ring[(i + 1) % n]!;
-      // Só curvas ganham normal suave. As quinas continuam vivas.
-      const blend = (o: { nx: number; ny: number }): [number, number] => {
-        if (o.nx * nx + o.ny * ny < 0.8) return [nx, ny];
-        const l = Math.hypot(nx + o.nx, ny + o.ny);
-        return [(nx + o.nx) / l, (ny + o.ny) / l];
-      };
-      const [nax, nay] = blend(before);
-      const [nbx, nby] = blend(after);
-      edges.push({ ax: a.x, ay: a.y, bx: b.x, by: b.y, up: b.y > a.y, nax, nay, nbx, nby });
+    points.forEach((a, i) => {
+      const b = points[(i + 1) % points.length]!;
+      edges.push({ ax: a.x, ay: a.y, bx: b.x, by: b.y, up: b.y > a.y });
     });
   }
   return edges;
 }
 
 const xAt = (e: Edge, y: number): number => e.ax + ((e.bx - e.ax) * (y - e.ay)) / (e.by - e.ay);
-
-/** Tira de `span` tudo que `covers` cobre. */
-function subtract(span: [number, number], covers: readonly [number, number][]): [number, number][] {
-  const out: [number, number][] = [];
-  let from = span[0];
-  for (const [a, b] of [...covers].sort((p, q) => p[0] - q[0])) {
-    if (a - from > EPS) out.push([from, Math.min(a, span[1])]);
-    from = Math.max(from, b);
-    if (from >= span[1]) break;
-  }
-  if (span[1] - from > EPS) out.push([from, span[1]]);
-  return out.filter(([a, b]) => b - a > EPS);
-}
 
 function slice(edges: readonly Edge[]): Trapezoid[] {
   const heights = edges.flatMap((e) => [e.ay, e.by]);
@@ -186,7 +138,7 @@ function slice(edges: readonly Edge[]): Trapezoid[] {
   heights.sort((a, b) => a - b);
   const levels = heights.filter((y, i) => i === 0 || y - heights[i - 1]! > 1e-5);
 
-  const bands: Trapezoid[][] = [];
+  const traps: Trapezoid[] = [];
   for (let k = 0; k + 1 < levels.length; k++) {
     const y0 = levels[k]!;
     const y1 = levels[k + 1]!;
@@ -195,7 +147,6 @@ function slice(edges: readonly Edge[]): Trapezoid[] {
       .filter((e) => Math.min(e.ay, e.by) < mid && Math.max(e.ay, e.by) > mid)
       .map((e) => ({ e, x: xAt(e, mid) }))
       .sort((a, b) => a.x - b.x);
-    const band: Trapezoid[] = [];
     let winding = 0;
     let left: Edge | null = null;
     for (const { e } of crossing) {
@@ -203,34 +154,17 @@ function slice(edges: readonly Edge[]): Trapezoid[] {
       winding += e.up ? 1 : -1;
       if (before === 0) left = e;
       else if (winding === 0 && left) {
-        band.push({
-          y0,
-          y1,
-          l0: xAt(left, y0),
-          r0: xAt(e, y0),
-          l1: xAt(left, y1),
-          r1: xAt(e, y1),
-          left,
-          right: e,
-          openBottom: [],
-          openTop: [],
-        });
+        traps.push({ band: k, y0, y1, l0: xAt(left, y0), r0: xAt(e, y0), l1: xAt(left, y1), r1: xAt(e, y1) });
       }
     }
-    bands.push(band);
   }
-  bands.forEach((band, k) => {
-    const below = (bands[k - 1] ?? []).map((t): [number, number] => [t.l1, t.r1]);
-    const above = (bands[k + 1] ?? []).map((t): [number, number] => [t.l0, t.r0]);
-    for (const t of band) {
-      t.openBottom = subtract([t.l0, t.r0], below);
-      t.openTop = subtract([t.l1, t.r1], above);
-    }
-  });
-  return bands.flat();
+  return traps;
 }
 
-function clip(poly: Polygon, nx: number, ny: number, d: number, side: number): Polygon | null {
+function clip(poly: Polygon, { nx, ny, d, side }: Plane): Polygon | null {
+  let whole = true;
+  for (let i = 0; i < poly.xs.length && whole; i++) whole = poly.xs[i]! * nx + poly.ys[i]! * ny <= d;
+  if (whole) return poly;
   const xs: number[] = [];
   const ys: number[] = [];
   const sides: number[] = [];
@@ -263,7 +197,9 @@ function clip(poly: Polygon, nx: number, ny: number, d: number, side: number): P
 function scatterSeeds(traps: readonly Trapezoid[], count: number, rng: Rng): Vector2[] {
   const areas = traps.map((t) => ((t.r0 - t.l0 + t.r1 - t.l1) / 2) * (t.y1 - t.y0));
   const total = areas.reduce((a, b) => a + b, 0);
-  const sample = (): Vector2 => {
+  let x = 0;
+  let y = 0;
+  const sample = () => {
     let pick = rng.next() * total;
     let k = 0;
     while (k < traps.length - 1 && pick > areas[k]!) pick -= areas[k++]!;
@@ -271,16 +207,22 @@ function scatterSeeds(traps: readonly Trapezoid[], count: number, rng: Rng): Vec
     const v = rng.next();
     const l = t.l0 + (t.l1 - t.l0) * v;
     const r = t.r0 + (t.r1 - t.r0) * v;
-    return new Vector2(l + (r - l) * rng.next(), t.y0 + (t.y1 - t.y0) * v);
+    x = l + (r - l) * rng.next();
+    y = t.y0 + (t.y1 - t.y0) * v;
   };
-  const seeds = [sample()];
+  sample();
+  const seeds = [new Vector2(x, y)];
   while (seeds.length < count) {
-    let best = sample();
+    const best = new Vector2();
     let far = -1;
+    sample();
     for (let i = 0; i < 7; i++) {
-      const p = sample();
-      const near = Math.min(...seeds.map((s) => s.distanceToSquared(p)));
-      if (near > far) [best, far] = [p, near];
+      sample();
+      let near = Infinity;
+      for (const s of seeds) near = Math.min(near, (s.x - x) ** 2 + (s.y - y) ** 2);
+      if (near <= far) continue;
+      far = near;
+      best.set(x, y);
     }
     seeds.push(best);
   }
@@ -301,7 +243,8 @@ function group(
     centers.forEach((c, i) => {
       // Lascas minúsculas nunca viram o centro de um caco.
       if (c.area < 0.12 || roots.includes(i)) return;
-      const near = Math.min(...roots.map((r) => Math.hypot(centers[r]!.x - c.x, centers[r]!.y - c.y)));
+      let near = Infinity;
+      for (const r of roots) near = Math.min(near, (centers[r]!.x - c.x) ** 2 + (centers[r]!.y - c.y) ** 2);
       if (near > far) [best, far] = [i, near];
     });
     if (best < 0) break;
@@ -336,29 +279,34 @@ function group(
   return owner;
 }
 
-interface RawCut extends Omit<Cut, 'a' | 'b'> {
-  a: number;
-  b: number;
-}
-
 function cutOnce(traps: readonly Trapezoid[], area: number, rng: Rng): Shattered {
   const seeds = scatterSeeds(traps, Math.round(13 + area * 0.75), rng);
   const polygons: Polygon[] = [];
 
-  const bisector = (from: number, to: number): [number, number, number] => {
+  const bisector = (from: number, to: number): Plane => {
     const [s, q] = [seeds[from]!, seeds[to]!];
     const l = s.distanceTo(q);
-    return [(q.x - s.x) / l, (q.y - s.y) / l, (q.lengthSq() - s.lengthSq()) / 2 / l];
+    return { nx: (q.x - s.x) / l, ny: (q.y - s.y) / l, d: (q.lengthSq() - s.lengthSq()) / 2 / l, side: to };
   };
   // Cada célula inteira primeiro: depois, um trapézio só precisa ser cortado pelas vizinhas de verdade.
   const cells = seeds.map((_, cell) => {
     const far = 40;
     const [xs, ys] = [[-far, far, far, -far], [-far, -far, far, far]];
     let poly: Polygon | null = { xs, ys, sides: [LEFT, LEFT, LEFT, LEFT], cell, trap: traps[0]!, part: -1 };
-    for (let o = 0; o < seeds.length && poly; o++) if (o !== cell) poly = clip(poly, ...bisector(cell, o), o);
+    // Das mais próximas para as mais distantes: passado o dobro do maior canto, nenhuma outra corta a célula.
+    const { x: sx, y: sy } = seeds[cell]!;
+    const away = seeds.map((s) => (s.x - sx) ** 2 + (s.y - sy) ** 2);
+    const order = seeds.map((_, o) => o).filter((o) => o !== cell).sort((a, b) => away[a]! - away[b]!);
+    for (const o of order) {
+      if (!poly) break;
+      let reach = 0;
+      for (let k = 0; k < poly.xs.length; k++) reach = Math.max(reach, (poly.xs[k]! - sx) ** 2 + (poly.ys[k]! - sy) ** 2);
+      if (away[o]! > reach * 4) break;
+      poly = clip(poly, bisector(cell, o));
+    }
     if (!poly) throw new Error('shatter: dois centros no mesmo ponto');
     return {
-      near: poly.sides.filter((side) => side >= 0),
+      near: poly.sides.filter((side) => side >= 0).map((side) => bisector(cell, side)),
       x0: Math.min(...poly.xs),
       x1: Math.max(...poly.xs),
       y0: Math.min(...poly.ys),
@@ -384,7 +332,7 @@ function cutOnce(traps: readonly Trapezoid[], area: number, rng: Rng): Shattered
     cells.forEach(({ near, x0, x1, y0: low, y1: high }, cell) => {
       if (low > y1 || high < y0 || x0 > Math.max(r0, r1) || x1 < Math.min(l0, l1)) return;
       let poly: Polygon | null = { ...base, cell };
-      for (let k = 0; k < near.length && poly; k++) poly = clip(poly, ...bisector(cell, near[k]!), near[k]!);
+      for (let k = 0; k < near.length && poly; k++) poly = clip(poly, near[k]!);
       if (poly) polygons.push(poly);
     });
   }
@@ -399,11 +347,11 @@ function cutOnce(traps: readonly Trapezoid[], area: number, rng: Rng): Shattered
     const b = p.xs[(k + 1) % p.xs.length]!;
     return [Math.min(a, b), Math.max(a, b)];
   };
-  const floors = new Map<string, { j: number; span: [number, number] }[]>();
+  const floors = new Map<number, { j: number; span: [number, number] }[]>();
   polygons.forEach((q, j) => {
     const bottom = span(q, BOTTOM);
     if (!bottom) return;
-    const key = `${q.cell}:${q.trap.y0}`;
+    const key = q.cell * 1e3 + q.trap.band;
     const list = floors.get(key);
     if (list) list.push({ j, span: bottom });
     else floors.set(key, [{ j, span: bottom }]);
@@ -411,7 +359,7 @@ function cutOnce(traps: readonly Trapezoid[], area: number, rng: Rng): Shattered
   polygons.forEach((p, i) => {
     const top = span(p, TOP);
     if (!top) return;
-    for (const { j, span: bottom } of floors.get(`${p.cell}:${p.trap.y1}`) ?? []) {
+    for (const { j, span: bottom } of floors.get(p.cell * 1e3 + p.trap.band + 1) ?? []) {
       if (Math.min(top[1], bottom[1]) - Math.max(top[0], bottom[0]) > 1e-5) parent[find(i)] = find(j);
     }
   });
@@ -428,11 +376,10 @@ function cutOnce(traps: readonly Trapezoid[], area: number, rng: Rng): Shattered
       const c = list[p.part]!;
       const n = p.xs.length;
       for (let i = 1; i + 1 < n; i++) {
-        const x = [p.xs[0]!, p.xs[i]!, p.xs[i + 1]!];
-        const y = [p.ys[0]!, p.ys[i]!, p.ys[i + 1]!];
-        const a = areaOf(x, y);
-        c.x += (a * (x[0]! + x[1]! + x[2]!)) / 3;
-        c.y += (a * (y[0]! + y[1]! + y[2]!)) / 3;
+        const [x0, y0, x1, y1, x2, y2] = [p.xs[0]!, p.ys[0]!, p.xs[i]!, p.ys[i]!, p.xs[i + 1]!, p.ys[i + 1]!];
+        const a = ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)) / 2;
+        c.x += (a * (x0 + x1 + x2)) / 3;
+        c.y += (a * (y0 + y1 + y2)) / 3;
         c.area += a;
       }
     }
@@ -444,7 +391,7 @@ function cutOnce(traps: readonly Trapezoid[], area: number, rng: Rng): Shattered
   };
 
   // As faixas picam cada corte em pedacinhos: aqui eles voltam a ser um trecho só.
-  const runs = new Map<string, { part: number; from: number; to: number }[]>();
+  const runs = new Map<number, { part: number; from: number; to: number }[]>();
   polygons.forEach((p) => {
     p.sides.forEach((other, k) => {
       if (other < 0) return;
@@ -456,12 +403,12 @@ function cutOnce(traps: readonly Trapezoid[], area: number, rng: Rng): Shattered
       const [tx, ty] = [-(q.y - s.y) / l, (q.x - s.x) / l];
       const a = p.xs[k]! * tx + p.ys[k]! * ty;
       const b = p.xs[j]! * tx + p.ys[j]! * ty;
-      const key = `${p.cell}:${other}`;
+      const key = p.cell * 1e3 + other;
       if (!runs.has(key)) runs.set(key, []);
       runs.get(key)!.push({ part: p.part, from: Math.min(a, b), to: Math.max(a, b) });
     });
   });
-  const joined = (key: string) => {
+  const joined = (key: number) => {
     const list = (runs.get(key) ?? []).sort((a, b) => a.from - b.from);
     const out: typeof list = [];
     for (const r of list) {
@@ -471,40 +418,20 @@ function cutOnce(traps: readonly Trapezoid[], area: number, rng: Rng): Shattered
     }
     return out;
   };
-  const raw: RawCut[] = [];
+  /** Lascas vizinhas: as que dividem um trecho de corte. */
+  const links: { a: number; b: number }[] = [];
   for (const key of runs.keys()) {
-    const [lo, hi] = key.split(':').map(Number) as [number, number];
+    const [lo, hi] = [Math.floor(key / 1e3), key % 1e3];
     if (lo > hi) continue;
-    const [s, q] = [seeds[lo]!, seeds[hi]!];
-    const l = s.distanceTo(q);
-    const [nx, ny] = [(q.x - s.x) / l, (q.y - s.y) / l];
-    const d = ((q.x + s.x) * nx + (q.y + s.y) * ny) / 2;
-    const others = joined(`${hi}:${lo}`);
+    const others = joined(hi * 1e3 + lo);
     for (const r of joined(key)) {
-      for (const o of others) {
-        const from = Math.max(r.from, o.from);
-        const to = Math.min(r.to, o.to);
-        if (to - from < 1e-5) continue;
-        raw.push({
-          a: r.part,
-          b: o.part,
-          ax: nx * d - ny * from,
-          ay: ny * d + nx * from,
-          bx: nx * d - ny * to,
-          by: ny * d + nx * to,
-          nx,
-          ny,
-        });
-      }
+      for (const o of others) if (Math.min(r.to, o.to) - Math.max(r.from, o.from) >= 1e-5) links.push({ a: r.part, b: o.part });
     }
   }
 
   const wanted = Math.min(MAX_SHARDS, Math.max(MIN_SHARDS, Math.round(area / 4.6 + rng.range(0.6, 2.4))));
-  const owner = group(measure(names.size), raw, wanted, rng);
+  const owner = group(measure(names.size), links, wanted, rng);
   for (const p of polygons) p.part = owner[p.part]!;
-  const cuts = raw
-    .map((c) => ({ ...c, a: owner[c.a]!, b: owner[c.b]! }))
-    .filter((c) => c.a !== c.b);
 
   const shards = measure(Math.max(...owner) + 1).map((c) => ({ ...c, radius: 0 }));
   const box = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
@@ -519,7 +446,7 @@ function cutOnce(traps: readonly Trapezoid[], area: number, rng: Rng): Shattered
       box.maxY = Math.max(box.maxY, y);
     });
   }
-  return { shards, polygons, cuts, ...box };
+  return { shards, polygons, ...box };
 }
 
 export interface Sliced {
@@ -548,258 +475,277 @@ export function shatter({ traps, area }: Sliced, rng: Rng): Shattered {
   return best;
 }
 
-// Mapa de distâncias: um quadro por letra, com a distância até a quebra (R) e até o contorno (G).
-export const ATLAS = { columns: 4, rows: 4, width: 8, height: 9.2, x: -4, y: -1.7, texels: 10 } as const;
-
-function drawAtlas(letters: readonly Shattered[], outlines: readonly number[][]): DataTexture {
-  const w = Math.round(ATLAS.width * ATLAS.texels);
-  const h = Math.round(ATLAS.height * ATLAS.texels);
-  const stride = w * ATLAS.columns;
-  const data = new Uint8Array(stride * h * ATLAS.rows * 2).fill(255);
-  const draw = (letter: number, channel: number, ax: number, ay: number, bx: number, by: number) => {
-    const reach = channel === 0 ? 1 : 0.3;
-    const ox = (letter % ATLAS.columns) * w;
-    const oy = Math.floor(letter / ATLAS.columns) * h;
-    const toCol = (x: number) => (x - ATLAS.x) * ATLAS.texels - 0.5;
-    const toRow = (y: number) => (y - ATLAS.y) * ATLAS.texels - 0.5;
-    const c0 = Math.max(0, Math.floor(toCol(Math.min(ax, bx) - reach)));
-    const c1 = Math.min(w - 1, Math.ceil(toCol(Math.max(ax, bx) + reach)));
-    const r0 = Math.max(0, Math.floor(toRow(Math.min(ay, by) - reach)));
-    const r1 = Math.min(h - 1, Math.ceil(toRow(Math.max(ay, by) + reach)));
-    const dx = bx - ax;
-    const dy = by - ay;
-    const l2 = dx * dx + dy * dy || 1;
-    for (let r = r0; r <= r1; r++) {
-      const y = ATLAS.y + (r + 0.5) / ATLAS.texels;
-      for (let c = c0; c <= c1; c++) {
-        const x = ATLAS.x + (c + 0.5) / ATLAS.texels;
-        const t = Math.min(1, Math.max(0, ((x - ax) * dx + (y - ay) * dy) / l2));
-        const ex = ax + dx * t - x;
-        const ey = ay + dy * t - y;
-        const d2 = ex * ex + ey * ey;
-        if (d2 >= reach * reach) continue;
-        const value = Math.round(Math.sqrt(d2) * 255);
-        const at = ((oy + r) * stride + ox + c) * 2 + channel;
-        if (value < data[at]!) data[at] = value;
-      }
-    }
-  };
-  letters.forEach((letter, i) => {
-    for (const c of letter.cuts) draw(i, 0, c.ax, c.ay, c.bx, c.by);
-    const o = outlines[i]!;
-    for (let k = 0; k < o.length; k += 4) draw(i, 1, o[k]!, o[k + 1]!, o[k + 2]!, o[k + 3]!);
-  });
-  const texture = new DataTexture(data, stride, h * ATLAS.rows, RGFormat, UnsignedByteType);
-  texture.magFilter = LinearFilter;
-  texture.minFilter = LinearFilter;
-  texture.needsUpdate = true;
-  return texture;
-}
-
-/** Ruído de valor suave, só para o relevo das quebras. */
-function bump(x: number, y: number, z: number): number {
-  return (
-    Math.sin(x * 3.1 + z * 2.3) * Math.sin(y * 2.7 - z * 3.7 + 1.3) +
-    0.5 * Math.sin(x * 6.7 - y * 5.3 + z * 7.1)
-  );
-}
-
 /** O que cada face é, para o shader. */
 export const FACE = 0;
 export const SIDE = 1;
 export const BREAK = 2;
+export const BACK = 3;
+
+/** O que cada linha é. As de quebra somem quando os cacos dos dois lados se encaixam. */
+export const RIM = 0;
+export const RIM_BACK = 1;
+export const CORNER = 2;
+/** Lateral de uma curva: só aparece onde ela vira de costas para quem olha. */
+export const CURVE = 3;
+export const CUT = 4;
+export const CUT_BACK = 5;
+export const CUT_CORNER = 6;
+
+/** Mais que isto entre dois trechos do contorno é quina, e não curva. Cosseno do ângulo. */
+const SHARP = 0.86;
+/** Menos que isto, os dois trechos são a mesma reta. */
+const STRAIGHT = 0.995;
+/** Desvio, em unidades da letra, a partir do qual um ponto faz parte do desenho. */
+const BEND = 1.5e-3;
+
+interface Loop {
+  shard: number;
+  ids: number[];
+}
+
+/** Os cacos de uma letra só pelo contorno: pontos em comum e, para cada caco, as voltas que o fecham. */
+function outline(letter: Shattered): { xs: number[]; ys: number[]; loops: Loop[]; owner: Map<number, number> } {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const known = new Map<number, number>();
+  const keyOf = (cx: number, cy: number) => (cx + 2e5) * 4e5 + cy + 2e5;
+  // Pontos em quadrados de meia unidade, para cada lado só olhar os que estão por perto.
+  const squares = new Map<number, number[]>();
+  const register = (x: number, y: number): number => {
+    const cx = Math.round(x * 1e4);
+    const cy = Math.round(y * 1e4);
+    for (let i = -1; i <= 1; i++) {
+      for (let j = -1; j <= 1; j++) {
+        const hit = known.get(keyOf(cx + i, cy + j));
+        if (hit !== undefined) return hit;
+      }
+    }
+    known.set(keyOf(cx, cy), xs.length);
+    const square = Math.floor(x * 2) * 1000 + Math.floor(y * 2);
+    const list = squares.get(square);
+    if (list) list.push(xs.length);
+    else squares.set(square, [xs.length]);
+    xs.push(x);
+    ys.push(y);
+    return xs.length - 1;
+  };
+  /** Todo ponto que cai no meio de um lado vira ponta dele: só assim os lados de dois vizinhos se anulam. */
+  const between = (a: number, b: number): number[] => {
+    const dx = xs[b]! - xs[a]!;
+    const dy = ys[b]! - ys[a]!;
+    const l = Math.hypot(dx, dy);
+    const found: { t: number; id: number }[] = [];
+    const slack = 1e-3;
+    const [x0, x1] = [Math.floor((Math.min(xs[a]!, xs[b]!) - slack) * 2), Math.floor((Math.max(xs[a]!, xs[b]!) + slack) * 2)];
+    const [y0, y1] = [Math.floor((Math.min(ys[a]!, ys[b]!) - slack) * 2), Math.floor((Math.max(ys[a]!, ys[b]!) + slack) * 2)];
+    for (let sx = x0; sx <= x1; sx++) {
+      for (let sy = y0; sy <= y1; sy++) {
+        const list = squares.get(sx * 1000 + sy);
+        if (!list) continue;
+        for (const k of list) {
+          if (k === a || k === b) continue;
+          const ex = xs[k]! - xs[a]!;
+          const ey = ys[k]! - ys[a]!;
+          const t = (ex * dx + ey * dy) / l;
+          if (t > 1e-4 && t < l - 1e-4 && Math.abs(ex * dy - ey * dx) / l < 2e-4) found.push({ t, id: k });
+        }
+      }
+    }
+    return found.length > 1 ? found.sort((p, q) => p.t - q.t).map((f) => f.id) : found.map((f) => f.id);
+  };
+
+  const rings = letter.polygons.map((p) => p.xs.map((x, k) => register(x, p.ys[k]!)));
+  const size = xs.length;
+  /** Saídas de cada ponto, por caco, com ele à esquerda. O que vai e volta fica dentro do caco, e se anula. */
+  const next = Array.from(letter.shards, () => new Map<number, number[]>());
+  letter.polygons.forEach(({ part }, i) => {
+    const exits = next[part]!;
+    const ring = rings[i]!;
+    for (let k = 0; k < ring.length; k++) {
+      const end = ring[(k + 1) % ring.length]!;
+      let from = ring[k]!;
+      if (from === end) continue;
+      for (const to of [...between(from, end), end]) {
+        const back = exits.get(to);
+        const at = back ? back.indexOf(from) : -1;
+        if (at >= 0) back!.splice(at, 1);
+        else if (exits.has(from)) exits.get(from)!.push(to);
+        else exits.set(from, [to]);
+        from = to;
+      }
+    }
+  });
+
+  const loops: Loop[] = [];
+  next.forEach((exits, shard) => {
+    for (const [first, list] of exits) {
+      while (list.length) {
+        const ids = [first];
+        let before = first;
+        let at = list.pop()!;
+        while (at !== first) {
+          ids.push(at);
+          const ways = exits.get(at);
+          if (!ways?.length) throw new Error('shatter: contorno aberto');
+          let pick = 0;
+          if (ways.length > 1) {
+            // Duas pontas do caco se tocam: segue rente à borda, para a volta não cruzar a si mesma.
+            const back = Math.atan2(ys[before]! - ys[at]!, xs[before]! - xs[at]!);
+            let least = Infinity;
+            ways.forEach((to, k) => {
+              const turn = (back - Math.atan2(ys[to]! - ys[at]!, xs[to]! - xs[at]!) + 4 * Math.PI) % (2 * Math.PI);
+              if (turn < least) [least, pick] = [turn, k];
+            });
+          }
+          before = at;
+          at = ways.splice(pick, 1)[0]!;
+        }
+        loops.push({ shard, ids });
+      }
+    }
+  });
+
+  // Fica só quem dobra a linha de algum caco. Nos vizinhos dele o ponto também fica, senão sobraria uma fresta.
+  const keep = new Uint8Array(size);
+  for (const { ids } of loops) {
+    const n = ids.length;
+    let start = 0;
+    for (let k = 1; k < n; k++) if (xs[ids[k]!]! < xs[ids[start]!]! || (xs[ids[k]!]! === xs[ids[start]!]! && ys[ids[k]!]! < ys[ids[start]!]!)) start = k;
+    let last = ids[start]!;
+    keep[last] = 1;
+    for (let k = 1; k < n; k++) {
+      const at = ids[(start + k) % n]!;
+      const to = ids[(start + k + 1) % n]!;
+      const [dx, dy] = [xs[to]! - xs[last]!, ys[to]! - ys[last]!];
+      const [ex, ey] = [xs[at]! - xs[last]!, ys[at]! - ys[last]!];
+      const off = Math.abs(ex * dy - ey * dx) / Math.max(Math.hypot(dx, dy), 1e-9);
+      if (off < BEND && ex * dx + ey * dy >= 0) continue;
+      keep[at] = 1;
+      last = at;
+    }
+  }
+  const slim = loops.map(({ shard, ids }) => ({ shard, ids: ids.filter((id) => keep[id]) })).filter(({ ids }) => Math.abs(areaOf(ids.map((id) => xs[id]!), ids.map((id) => ys[id]!))) > 1e-3);
+  /** Caco que tem cada lado, no sentido em que ele fica à esquerda. */
+  const owner = new Map<number, number>();
+  for (const { shard, ids } of slim) ids.forEach((a, k) => owner.set(a * size + ids[(k + 1) % ids.length]!, shard));
+  return { xs, ys, loops: slim, owner };
+}
+
+const holds = (ring: readonly Vector2[], x: number, y: number): boolean => {
+  let inside = false;
+  ring.forEach((a, k) => {
+    const b = ring[(k + 1) % ring.length]!;
+    if (a.y > y !== b.y > y && x < a.x + ((b.x - a.x) * (y - a.y)) / (b.y - a.y)) inside = !inside;
+  });
+  return inside;
+};
 
 /**
- * Uma geometria só para todas as letras. Cada vértice traz `meta` (caco, tipo de face, letra),
- * e a posição fica no espaço da letra na escala 1.
+ * Uma geometria só para todas as letras: `body` são as faces e `edges`, as arestas de verdade.
+ * As posições ficam no espaço da letra na escala 1, e cada vértice diz de que caco é.
  */
-export function buildGeometry(letters: readonly Shattered[]): { geometry: BufferGeometry; atlas: DataTexture } {
+export function buildGeometry(letters: readonly Shattered[]): { body: BufferGeometry; edges: InstancedBufferGeometry } {
   const position: number[] = [];
-  const normal: number[] = [];
+  /** Caco e tipo da face. */
   const meta: number[] = [];
   const index: number[] = [];
-  const outlines: number[][] = [];
+  const from: number[] = [];
+  const to: number[] = [];
+  /** Caco, caco vizinho, tipo da linha e pontas que avançam para fechar a quina. */
+  const edge: number[] = [];
+  /** Para que lado olham as duas faces que se encontram na linha. */
+  const flank: number[] = [];
   const half = DEPTH / 2;
-  let firstShard = 0;
+  let first = 0;
 
-  const vertex = (x: number, y: number, z: number, nx: number, ny: number, nz: number, shard: number, kind: number, letter: number) => {
+  const vertex = (x: number, y: number, z: number, shard: number, kind: number) => {
     position.push(x, y, z);
-    normal.push(nx * 127, ny * 127, nz * 127, 0);
-    meta.push(shard, kind, letter, 0);
+    meta.push(shard, kind, 0, 0);
     return position.length / 3 - 1;
   };
 
-  letters.forEach((letter, which) => {
-    const outline: number[] = [];
-    outlines.push(outline);
+  for (const letter of letters) {
+    const { xs, ys, loops, owner } = outline(letter);
+    const size = xs.length;
+    const inside: { outers: number[][]; holes: number[][] }[] = letter.shards.map(() => ({ outers: [], holes: [] }));
+    for (const { shard, ids } of loops) {
+      const solid = areaOf(ids.map((id) => xs[id]!), ids.map((id) => ys[id]!)) > 0;
+      inside[shard]![solid ? 'outers' : 'holes'].push(ids);
 
-    // Todo ponto que cai no meio de um lado vira vértice dele. Sem isso, sobram frestas de um pixel.
-    const px: number[] = [];
-    const py: number[] = [];
-    const known = new Map<number, number>();
-    const keyOf = (cx: number, cy: number) => (cx + 2e5) * 4e5 + cy + 2e5;
-    // Pontos em quadrados de meia unidade, para cada lado só olhar os que estão por perto.
-    const squares = new Map<number, number[]>();
-    const register = (x: number, y: number): number => {
-      const cx = Math.round(x * 1e4);
-      const cy = Math.round(y * 1e4);
-      for (let i = -1; i <= 1; i++) {
-        for (let j = -1; j <= 1; j++) {
-          const hit = known.get(keyOf(cx + i, cy + j));
-          if (hit !== undefined) return hit;
+      const me = first + shard;
+      const sides = ids.map((a, k) => {
+        const b = ids[(k + 1) % ids.length]!;
+        const other = owner.get(b * size + a);
+        const l = Math.hypot(xs[b]! - xs[a]!, ys[b]! - ys[a]!);
+        return { a, b, other: other === undefined ? -1 : first + other, dx: (xs[b]! - xs[a]!) / l, dy: (ys[b]! - ys[a]!) / l };
+      });
+      sides.forEach((side, k) => {
+        const { a, b, other, dx, dy } = side;
+        const before = sides[(k + sides.length - 1) % sides.length]!;
+        const after = sides[(k + 1) % sides.length]!;
+        const broken = other >= 0;
+        const [ax, ay, bx, by] = [xs[a]!, ys[a]!, xs[b]!, ys[b]!];
+        const kind = broken ? BREAK : SIDE;
+        const v = vertex(ax, ay, half, me, kind);
+        vertex(ax, ay, -half, me, kind);
+        vertex(bx, by, -half, me, kind);
+        vertex(bx, by, half, me, kind);
+        index.push(v, v + 1, v + 2, v, v + 2, v + 3);
+
+        const bend = before.dx * dx + before.dy * dy;
+        // Uma quina com a quebra se desfaz no encaixe: ali a ponta só avança enquanto o caco está solto.
+        const cap = (near: typeof side, turned: boolean) => (!turned ? 0 : near.other >= 0 && !broken ? 2 : 1);
+        const caps = cap(before, bend < STRAIGHT) + 3 * cap(after, after.dx * dx + after.dy * dy < STRAIGHT);
+        for (const [z, line] of [[half, broken ? CUT : RIM], [-half, broken ? CUT_BACK : RIM_BACK]] as const) {
+          from.push(ax, ay, z);
+          to.push(bx, by, z);
+          edge.push(me, broken ? other : me, line, caps);
+          flank.push(0, 0, 0, 0);
         }
-      }
-      known.set(keyOf(cx, cy), px.length);
-      const square = Math.floor(x * 2) * 1000 + Math.floor(y * 2);
-      const list = squares.get(square);
-      if (list) list.push(px.length);
-      else squares.set(square, [px.length]);
-      px.push(x);
-      py.push(y);
-      return px.length - 1;
-    };
-    const between = (a: number, b: number): number[] => {
-      const dx = px[b]! - px[a]!;
-      const dy = py[b]! - py[a]!;
-      const l = Math.hypot(dx, dy);
-      const found: { t: number; id: number }[] = [];
-      const cell = (n: number) => Math.floor(n * 2);
-      const slack = 1e-3;
-      for (let sx = cell(Math.min(px[a]!, px[b]!) - slack); sx <= cell(Math.max(px[a]!, px[b]!) + slack); sx++) {
-        for (let sy = cell(Math.min(py[a]!, py[b]!) - slack); sy <= cell(Math.max(py[a]!, py[b]!) + slack); sy++) {
-          for (const k of squares.get(sx * 1000 + sy) ?? []) {
-            if (k === a || k === b) continue;
-            const ex = px[k]! - px[a]!;
-            const ey = py[k]! - py[a]!;
-            const t = (ex * dx + ey * dy) / l;
-            if (t > 1e-4 && t < l - 1e-4 && Math.abs(ex * dy - ey * dx) / l < 2e-4) found.push({ t, id: k });
-          }
-        }
-      }
-      return found.sort((p, q) => p.t - q.t).map((f) => f.id);
-    };
+        // Do contorno para a quebra a linha é da quebra: com a letra inteira, ali não há quina nenhuma.
+        if (bend > STRAIGHT) return;
+        const cut = broken ? other : before.other;
+        from.push(ax, ay, half);
+        to.push(ax, ay, -half);
+        edge.push(me, cut >= 0 ? cut : me, cut >= 0 ? CUT_CORNER : bend < SHARP ? CORNER : CURVE, 0);
+        flank.push(before.dy * 127, -before.dx * 127, dy * 127, -dx * 127);
+      });
+    }
 
-    const rings = letter.polygons.map((p) => p.xs.map((x, k) => register(x, p.ys[k]!)));
-    const ends = letter.cuts.map((c) => {
-      const a = register(c.ax, c.ay);
-      const b = register(c.bx, c.by);
-      const parts = Math.max(1, Math.round(Math.hypot(c.bx - c.ax, c.by - c.ay) / 0.5));
-      for (let k = 1; k < parts; k++) {
-        register(c.ax + ((c.bx - c.ax) * k) / parts, c.ay + ((c.by - c.ay) * k) / parts);
-      }
-      return [a, b] as const;
-    });
-
-    letter.polygons.forEach((p, i) => {
-      const shard = firstShard + p.part;
-      const ring = rings[i]!;
-      const loop: number[] = [];
-      const n = ring.length;
-      let cx = 0;
-      let cy = 0;
-      for (let k = 0; k < n; k++) {
-        const a = ring[k]!;
-        const b = ring[(k + 1) % n]!;
-        cx += px[a]! / n;
-        cy += py[a]! / n;
-        if (a === b) continue;
-        const chain = [a, ...between(a, b), b];
-        loop.push(...chain.slice(0, -1));
-
-        const side = p.sides[k]!;
-        if (side >= 0) continue;
-        const edge = side === LEFT ? p.trap.left : side === RIGHT ? p.trap.right : null;
-        const open = side === BOTTOM ? p.trap.openBottom : p.trap.openTop;
-        for (let s = 0; s + 1 < chain.length; s++) {
-          const [ax, ay] = [px[chain[s]!]!, py[chain[s]!]!];
-          const [bx, by] = [px[chain[s + 1]!]!, py[chain[s + 1]!]!];
-          const mid = (ax + bx) / 2;
-          if (!edge && !open.some(([from, to]) => mid > from && mid < to)) continue;
-          outline.push(ax, ay, bx, by);
-          const l = Math.hypot(bx - ax, by - ay);
-          const flat: [number, number] = [(by - ay) / l, (ax - bx) / l];
-          const smooth = (y: number): [number, number] => {
-            if (!edge) return flat;
-            const t = (y - edge.ay) / (edge.by - edge.ay);
-            const nx = edge.nax + (edge.nbx - edge.nax) * t;
-            const ny = edge.nay + (edge.nby - edge.nay) * t;
-            const sign = (nx * flat[0] + ny * flat[1] < 0 ? -1 : 1) / Math.hypot(nx, ny);
-            return [nx * sign, ny * sign];
-          };
-          const [na, nb] = [smooth(ay), smooth(by)];
-          const v0 = vertex(ax, ay, half, na[0], na[1], 0, shard, SIDE, which);
-          vertex(ax, ay, -half, na[0], na[1], 0, shard, SIDE, which);
-          vertex(bx, by, -half, nb[0], nb[1], 0, shard, SIDE, which);
-          vertex(bx, by, half, nb[0], nb[1], 0, shard, SIDE, which);
-          index.push(v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3);
-        }
-      }
-      for (const face of [1, -1]) {
-        const center = vertex(cx, cy, half * face, 0, 0, face, shard, FACE, which);
-        for (const id of loop) vertex(px[id]!, py[id]!, half * face, 0, 0, face, shard, FACE, which);
-        for (let k = 0; k < loop.length; k++) {
-          const a = center + 1 + k;
-          const b = center + 1 + ((k + 1) % loop.length);
-          if (face > 0) index.push(center, a, b);
-          else index.push(center, b, a);
+    // Um tico fora do lugar, só para triangular: pontos alinhados seriam descartados, e abririam uma fresta.
+    const nudge = (id: number) => new Vector2(xs[id]! + 1e-7 * ((id * 7919) % 13), ys[id]! + 1e-7 * ((id * 104729) % 17));
+    inside.forEach(({ outers, holes }, shard) => {
+      // Um caco pode ser duas partes que só se tocam numa ponta.
+      for (const outer of outers) {
+        const shape = outer.map(nudge);
+        const own = outers.length === 1 ? holes : holes.filter((hole) => holds(shape, xs[hole[0]!]!, ys[hole[0]!]!));
+        const triangles = ShapeUtils.triangulateShape(shape, own.map((hole) => hole.map(nudge)));
+        const ids = [outer, ...own].flat();
+        const front = position.length / 3;
+        for (const id of ids) vertex(xs[id]!, ys[id]!, half, first + shard, FACE);
+        const back = position.length / 3;
+        for (const id of ids) vertex(xs[id]!, ys[id]!, -half, first + shard, BACK);
+        for (const [a, b, c] of triangles as [number, number, number][]) {
+          index.push(front + a, front + b, front + c, back + a, back + c, back + b);
         }
       }
     });
+    first += letter.shards.length;
+  }
 
-    // Quebras: o mesmo relevo dos dois lados, então um caco entra no outro sem sobra.
-    const rows = 3;
-    letter.cuts.forEach((c, i) => {
-      const [a, b] = ends[i]!;
-      if (a === b) return;
-      const chain = [a, ...between(a, b), b];
-      const l = Math.hypot(c.bx - c.ax, c.by - c.ay);
-      const point = (col: number, row: number): [number, number, number] => {
-        const x = px[chain[col]!]!;
-        const y = py[chain[col]!]!;
-        const v = row / rows;
-        const t = Math.hypot(x - c.ax, y - c.ay) / l;
-        // Zero nas bordas: ali o relevo apareceria na face ou no contorno.
-        const inside = Math.sin(Math.PI * v) * Math.min(1, 5 * t * (1 - t)) * Math.min(1, l);
-        const z = half - v * DEPTH;
-        const push = 0.16 * inside * bump(x, y, z);
-        return [x + c.nx * push, y + c.ny * push, z];
-      };
-      for (let col = 0; col + 1 < chain.length; col++) {
-        for (let row = 0; row < rows; row++) {
-          const [p, q, r, s] = [point(col, row), point(col, row + 1), point(col + 1, row + 1), point(col + 1, row)];
-          const flip = (col + row) % 2 === 0;
-          for (const tri of flip ? [[p, q, r], [p, r, s]] : [[p, q, s], [q, r, s]]) {
-            const [u, v, w] = tri as [typeof p, typeof p, typeof p];
-            const [e1x, e1y, e1z] = [v[0] - u[0], v[1] - u[1], v[2] - u[2]];
-            const [e2x, e2y, e2z] = [w[0] - u[0], w[1] - u[1], w[2] - u[2]];
-            let nx = e1y * e2z - e1z * e2y;
-            let ny = e1z * e2x - e1x * e2z;
-            let nz = e1x * e2y - e1y * e2x;
-            const size = Math.hypot(nx, ny, nz) || 1;
-            nx /= size;
-            ny /= size;
-            nz /= size;
-            const outward = nx * c.nx + ny * c.ny > 0;
-            for (const [part, sign] of [[c.a, 1], [c.b, -1]] as const) {
-              const keep = outward === (sign > 0);
-              const k = keep ? 1 : -1;
-              const first = vertex(...u, nx * k, ny * k, nz * k, firstShard + part, BREAK, which);
-              vertex(...v, nx * k, ny * k, nz * k, firstShard + part, BREAK, which);
-              vertex(...w, nx * k, ny * k, nz * k, firstShard + part, BREAK, which);
-              if (keep) index.push(first, first + 1, first + 2);
-              else index.push(first, first + 2, first + 1);
-            }
-          }
-        }
-      }
-    });
-    firstShard += letter.shards.length;
-  });
+  const body = new BufferGeometry();
+  body.setAttribute('position', new BufferAttribute(new Float32Array(position), 3));
+  body.setAttribute('meta', new BufferAttribute(new Uint8Array(meta), 4));
+  body.setIndex(new BufferAttribute(new Uint32Array(index), 1));
 
-  const geometry = new BufferGeometry();
-  geometry.setAttribute('position', new BufferAttribute(new Float32Array(position), 3));
-  geometry.setAttribute('normal', new BufferAttribute(new Int8Array(normal), 4, true));
-  geometry.setAttribute('meta', new BufferAttribute(new Uint8Array(meta), 4));
-  geometry.setIndex(new BufferAttribute(new Uint32Array(index), 1));
-  return { geometry, atlas: drawAtlas(letters, outlines) };
+  const quad = lineQuad();
+  const edges = new InstancedBufferGeometry();
+  edges.index = quad.index;
+  edges.setAttribute('position', quad.getAttribute('position'));
+  edges.setAttribute('aFrom', new InstancedBufferAttribute(new Float32Array(from), 3));
+  edges.setAttribute('aTo', new InstancedBufferAttribute(new Float32Array(to), 3));
+  edges.setAttribute('aEdge', new InstancedBufferAttribute(new Uint8Array(edge), 4));
+  edges.setAttribute('aFlank', new InstancedBufferAttribute(new Int8Array(flank), 4, true));
+  edges.instanceCount = from.length / 3;
+  return { body, edges };
 }

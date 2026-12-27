@@ -69,7 +69,7 @@ for (const size of [{ width: 1000, height: 640 }, { width: 390, height: 844 }]) 
       const { renderer, scene, camera } = stage;
       const water = scene.getObjectByName('water') as InstanceType<typeof THREE.Mesh>;
       const root = scene.getObjectByName('current')!;
-      const [band, sparks] = root.children as [InstanceType<typeof THREE.Mesh>, InstanceType<typeof THREE.Points>];
+      const band = root.children[0] as InstanceType<typeof THREE.Mesh>;
       const point = camera.position.clone();
       for (let k = 0; k < 7; k++) {
         for (let i = 0; i <= 80; i++) {
@@ -86,19 +86,18 @@ for (const size of [{ width: 1000, height: 640 }, { width: 390, height: 844 }]) 
       water.visible = false;
       advance(3);
       const { calls } = renderer.info.render;
-      sparks.visible = false;
 
-      // A faixa e o mar com os próprios vertex shaders, gravando em cada pixel onde a faixa está no mundo.
+      // O feixe e o mar com os próprios vertex shaders, gravando em cada pixel onde o feixe está no mundo.
       const own = band.material as InstanceType<typeof THREE.ShaderMaterial>;
       const sea = water.material as InstanceType<typeof THREE.ShaderMaterial>;
       const probe = new THREE.ShaderMaterial({
         uniforms: own.uniforms,
         side: THREE.DoubleSide,
         vertexShader: own.vertexShader
-          .replace('varying float vAlong;', 'varying float vAlong; varying float vY;')
-          .replace('vWater = r.place.xz;', 'vWater = r.place.xz; vY = r.place.y;'),
-        fragmentShader: `varying float vY; varying vec2 vWater; varying float vAcross; varying float vSky;
-          void main() { if (abs(vAcross) > 0.6 || vSky > 0.0) discard; gl_FragColor = vec4(vWater.x, vY, vWater.y, 1.0); }`,
+          .replace('varying float vAlong;', 'varying float vAlong; varying vec3 vPlace; varying float vSky;')
+          .replace('vAlong = r.along;', 'vAlong = r.along; vPlace = r.place; vSky = r.sky;'),
+        fragmentShader: `varying vec3 vPlace; varying float vSky; varying float vAlpha;
+          void main() { if (vAlpha < 0.1 || vSky > 0.0) discard; gl_FragColor = vec4(vPlace, 1.0); }`,
       });
       const hole = new THREE.ShaderMaterial({
         uniforms: sea.uniforms,
@@ -166,8 +165,8 @@ for (const size of [{ width: 1000, height: 640 }, { width: 390, height: 844 }]) 
 test('o traço aparece sob o dedo antes de soltar, no mar e no céu', async ({ page }) => {
   const errors = watchErrors(page);
   await open(page, 'piece=infinite,water,current&seed=2&t=0.5&energy=0.3&still=1');
-  /** Quanto a cena mudou em volta do ponto, em relação à mesma cena sem a correnteza. */
-  const glowAt = (x: number, y: number) =>
+  /** Pixels que a correnteza acende com força no quadrado de 24 em volta do ponto. */
+  const litAt = (x: number, y: number) =>
     page.evaluate(([x, y]) => {
       const { stage, advance } = window.__piece!;
       const root = stage.scene.getObjectByName('current')!;
@@ -175,7 +174,7 @@ test('o traço aparece sob o dedo antes de soltar, no mar e no céu', async ({ p
       const read = () => {
         const pixels = new Uint8Array(24 * 24 * 4);
         gl.readPixels(x! - 12, gl.drawingBufferHeight - y! - 12, 24, 24, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-        return pixels.reduce((sum, v) => sum + v, 0) / (24 * 24 * 3);
+        return pixels;
       };
       advance(1 / 60);
       const lit = read();
@@ -183,14 +182,17 @@ test('o traço aparece sob o dedo antes de soltar, no mar e no céu', async ({ p
       stage.render();
       const plain = read();
       root.visible = true;
-      return lit - plain;
+      return lit.filter((v, i) => i % 4 === 1 && v - plain[i]! > 40).length;
     }, [x, y] as const);
   await page.mouse.move(120, 600);
   await page.mouse.down();
+  // Desenhar pede segurar: arrastar direto no vazio navega.
+  await page.waitForTimeout(450);
   for (let i = 1; i <= 12; i++) await page.mouse.move(120 + i * 20, 600 - i * 6);
-  expect(await glowAt(360, 528)).toBeGreaterThan(12);
+  // Uma linha que atravessa o quadrado acende pelo menos um pixel por coluna.
+  expect(await litAt(360, 528)).toBeGreaterThan(24);
   for (let i = 1; i <= 20; i++) await page.mouse.move(360 + i * 14, 528 - i * 21);
-  expect(await glowAt(640, 108)).toBeGreaterThan(12);
+  expect(await litAt(640, 108)).toBeGreaterThan(24);
   await page.mouse.up();
   expect(errors).toEqual([]);
 });

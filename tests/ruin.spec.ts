@@ -38,7 +38,7 @@ async function open(page: Page, query = ''): Promise<void> {
             .material;
           const data = material?.uniforms?.uShards?.value.image.data;
           if (!data || list.length) return;
-          for (let k = 12; k < data.length; k += 20) list.push(probe.toScreen(data[k]!, data[k + 1]!, data[k + 2]!));
+          for (let k = 12; k < data.length; k += 16) list.push(probe.toScreen(data[k]!, data[k + 1]!, data[k + 2]!));
         });
         return list;
       },
@@ -120,9 +120,7 @@ test('montada, a palavra não mostra onde foi cortada', async ({ page }) => {
         child.traverse((node) => {
           const { material } = node as { material?: { uniforms?: object } };
           if (!material) return;
-          const letters = !!material.uniforms && 'uAtlas' in material.uniforms;
-          node.visible = letters; // sem o halo, que acompanha os cacos
-          ours ||= letters;
+          ours ||= !!material.uniforms && 'uShards' in material.uniforms;
         });
         child.visible = ours;
       }
@@ -136,9 +134,9 @@ test('montada, a palavra não mostra onde foi cortada', async ({ page }) => {
     };
     const shots = [1, 2, 3].map(shoot);
     const width = gl.drawingBufferWidth;
-    // Só o miolo da letra: no contorno, a suavização muda um pouco com a triangulação.
+    // Só o miolo das faces: nas quinas, a ordem em que as linhas se cruzam muda com o corte. O fundo é branco.
     const inside = (s: Uint8Array, i: number) => {
-      for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) if (s[i + (y * width + x) * 4]! > 130) return false;
+      for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) if (s[i + (y * width + x) * 4]! > 40) return false;
       return true;
     };
     let letters = 0;
@@ -151,6 +149,7 @@ test('montada, a palavra não mostra onde foi cortada', async ({ page }) => {
     }
     return { letters, changed };
   });
+  console.log(JSON.stringify(different));
   expect(different.letters).toBeGreaterThan(8000);
   expect(different.changed).toBeLessThan(different.letters * 0.001);
 });

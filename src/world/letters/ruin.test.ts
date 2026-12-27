@@ -4,7 +4,9 @@ import { FontLoader } from 'three/addons/loaders/FontLoader.js';
 import { describe, expect, it } from 'vitest';
 import { WORD } from '../../core/contract';
 import { createRandom } from '../../core/random';
-import { BREAK, buildGeometry, glyphContours, MAX_SHARDS, MIN_SHARDS, shatter, sliceGlyph } from './shatter';
+import {
+  BACK, BREAK, buildGeometry, FACE, glyphContours, MAX_SHARDS, MIN_SHARDS, RIM, shatter, SIDE, sliceGlyph,
+} from './shatter';
 
 const font = new FontLoader().parse(JSON.parse(readFileSync('public/fonts/InterExtraBold.json', 'utf8')));
 const chars = [...new Set(WORD)];
@@ -35,6 +37,12 @@ function scanArea(contours: Vector2[][], lines = 6000): number {
   return area;
 }
 
+const toSegment = (x: number, y: number, a: Vector2, b: Vector2): number => {
+  const [dx, dy] = [b.x - a.x, b.y - a.y];
+  const t = Math.min(1, Math.max(0, ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+  return Math.hypot(a.x + dx * t - x, a.y + dy * t - y);
+};
+
 describe('shatter', () => {
   it.each(chars)('os cacos de %s somam a área da letra', (char) => {
     const real = scanArea(glyphContours(font, char, 40));
@@ -61,33 +69,52 @@ describe('shatter', () => {
     }
   });
 
-  it('cada caco é uma casca fechada: todo lado de triângulo tem um par no sentido contrário', () => {
+  it('cada caco é uma casca fechada, com a área certa, e só tem linha onde há aresta', () => {
     for (const char of chars) {
-      const { geometry, atlas } = buildGeometry([shatter(sliceGlyph(glyphContours(font, char)), createRandom(5))]);
-      const position = geometry.getAttribute('position');
-      const meta = geometry.getAttribute('meta');
-      const index = geometry.getIndex()!;
-      const corner = (v: number) => {
-        const [x, y, z] = [position.getX(v), position.getY(v), position.getZ(v)].map((n) => Math.round(n * 2e3));
-        return { flat: `${meta.getX(v)}|${x},${y}`, z: z! };
-      };
-      const sums = new Map<string, number>();
-      const add = (key: string, n: number) => sums.set(key, (sums.get(key) ?? 0) + n);
-      for (let i = 0; i < index.count; i += 3) {
-        const tri = [0, 1, 2].map((k) => corner(index.getX(i + k)));
-        tri.forEach((a, k) => {
-          const b = tri[(k + 1) % 3]!;
-          const [p, q] = [`${a.flat},${a.z}`, `${b.flat},${b.z}`];
-          // Nas arestas verticais a quebra tem mais divisões que a lateral: vale o comprimento.
-          if (a.flat === b.flat) add(a.flat, b.z - a.z);
-          else if (p < q) add(`${p}>${q}`, 1);
-          else add(`${q}>${p}`, -1);
-        });
+      const contours = glyphContours(font, char);
+      const glyph = sliceGlyph(contours);
+      for (let seed = 1; seed <= 8; seed++) {
+        const letter = shatter(glyph, createRandom(seed));
+        const { body, edges } = buildGeometry([letter]);
+        const position = body.getAttribute('position');
+        const meta = body.getAttribute('meta');
+        const index = body.getIndex()!;
+        const at = (v: number) => [position.getX(v), position.getY(v), position.getZ(v)].map((n) => Math.round(n * 1e4)).join();
+        const sums = new Map<string, number>();
+        const areas = letter.shards.map(() => 0);
+        const kinds = new Set<number>();
+        for (let i = 0; i < index.count; i += 3) {
+          const [a, b, c] = [index.getX(i), index.getX(i + 1), index.getX(i + 2)];
+          const shard = meta.getX(a);
+          kinds.add(meta.getY(a));
+          if (meta.getY(a) === FACE) {
+            const [abx, aby] = [position.getX(b) - position.getX(a), position.getY(b) - position.getY(a)];
+            const [acx, acy] = [position.getX(c) - position.getX(a), position.getY(c) - position.getY(a)];
+            areas[shard]! += (abx * acy - acx * aby) / 2;
+          }
+          for (const [from, to] of [[a, b], [b, c], [c, a]] as const) {
+            const [p, q] = [at(from), at(to)];
+            // Todo lado de triângulo tem um par no sentido contrário.
+            const [key, way] = p < q ? [`${shard}|${p}>${q}`, 1] : [`${shard}|${q}>${p}`, -1];
+            sums.set(key, (sums.get(key) ?? 0) + way);
+          }
+        }
+        expect([...sums.values()].filter((n) => n !== 0), `${char} ${seed}`).toEqual([]);
+        expect([...kinds].sort()).toEqual([FACE, SIDE, BREAK, BACK].sort());
+        areas.forEach((area, k) => expect(Math.abs(area - letter.shards[k]!.area), `${char} ${seed}, caco ${k}`).toBeLessThan(0.02));
+
+        // Uma linha de contorno perdida no meio da letra entregaria o corte com a palavra montada.
+        const [from, to, edge] = [edges.getAttribute('aFrom'), edges.getAttribute('aTo'), edges.getAttribute('aEdge')];
+        for (let i = 0; i < from.count; i++) {
+          if (edge.getZ(i) !== RIM) continue;
+          const [x, y] = [(from.getX(i) + to.getX(i)) / 2, (from.getY(i) + to.getY(i)) / 2];
+          let away = Infinity;
+          for (const ring of contours) ring.forEach((a, k) => (away = Math.min(away, toSegment(x, y, a, ring[(k + 1) % ring.length]!))));
+          expect(away, `${char} ${seed}: linha solta em ${x}, ${y}`).toBeLessThan(0.02);
+        }
+        body.dispose();
+        edges.dispose();
       }
-      expect([...sums.values()].filter((n) => n !== 0), char).toEqual([]);
-      expect(Array.from({ length: meta.count }, (_, v) => meta.getY(v))).toContain(BREAK);
-      geometry.dispose();
-      atlas.dispose();
     }
   });
 });

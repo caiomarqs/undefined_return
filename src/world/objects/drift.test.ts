@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { type Mesh, PerspectiveCamera, Scene, type Vector2, Vector3, type WebGLRenderer } from 'three';
+import { BufferGeometry, InstancedBufferGeometry, type Mesh, PerspectiveCamera, Scene, type Vector2, Vector3, type WebGLRenderer } from 'three';
 import { FontLoader } from 'three/addons/loaders/FontLoader.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Ctx, Frame, Gesture, Letters, Matter, World } from '../../core/contract';
@@ -8,6 +8,23 @@ import { createLetters } from '../letters/ruin';
 import { createSea } from '../matter/water';
 import { createSpace } from '../space/infinite';
 import { createObjects, SHAPE_NAMES } from './drift';
+
+// O corte é o de verdade, feito uma vez por semente em vez de uma vez por tela. A malha para a placa de vídeo
+// só serve para desenhar e tem os testes dela em `ruin.test.ts`.
+vi.mock('../letters/shatter', async (original) => {
+  const real = await original<typeof import('../letters/shatter')>();
+  const known = new Map<number, ReturnType<typeof real.shatter>>();
+  return {
+    ...real,
+    shatter: (...[glyph, rng]: Parameters<typeof real.shatter>) => {
+      const key = rng.fork('key').next();
+      const cut = known.get(key) ?? real.shatter(glyph, rng);
+      known.set(key, cut);
+      return cut;
+    },
+    buildGeometry: () => ({ body: new BufferGeometry(), edges: new InstancedBufferGeometry() }),
+  };
+});
 
 const font = new FontLoader().parse(JSON.parse(readFileSync('public/fonts/InterExtraBold.json', 'utf8')));
 const point = new Vector3();
@@ -54,14 +71,14 @@ function setup(w: number, h: number, seed: number, reducedMotion = false) {
   });
   const letters: Letters = (world.letters = createLetters(ctx, font));
   const objects = createObjects(ctx);
-  const meshes = scene.getObjectByName('drift')!.children.filter((node): node is Mesh => node.name !== 'reflection') as Mesh[];
+  const meshes = scene.getObjectByName('drift')!.children as Mesh[];
   const frame: Frame = {
     dt: 1 / 60,
     time: 0,
     audio: { playing: false, bass: 0, mid: 0, high: 0, level: 0, beat: 0, bands: new Float32Array(16) },
   };
   const step = (seconds: number, visit?: () => void) => {
-    for (let i = Math.round(seconds * 60); i > 0; i--) {
+    for (let i = Math.round(seconds / frame.dt); i > 0; i--) {
       frame.time += frame.dt;
       for (const piece of [space, matter, letters, objects]) piece.update(frame);
       visit?.();
@@ -73,7 +90,7 @@ function setup(w: number, h: number, seed: number, reducedMotion = false) {
     camera.updateProjectionMatrix();
     space.resize(width, height);
   };
-  return { scene, camera, space, letters, objects, meshes, taps, step, resize, size };
+  return { scene, camera, space, letters, objects, meshes, taps, frame, step, resize, size };
 }
 type Setup = ReturnType<typeof setup>;
 
@@ -128,7 +145,7 @@ function shards(s: Setup): { x: number; y: number; r: number }[] {
     const data = material?.uniforms?.uShards?.value.image.data;
     if (!data || list.length) return;
     const focal = s.size.h / 2 / Math.tan((s.camera.fov * Math.PI) / 360);
-    for (let k = 12; k < data.length; k += 20) {
+    for (let k = 12; k < data.length; k += 16) {
       const depth = point.set(data[k]!, data[k + 1]!, data[k + 2]!).distanceTo(s.camera.position);
       list.push({ ...toScreen(s, point), r: (data[k + 3]! * 0.75 * focal) / depth });
     }
@@ -180,11 +197,12 @@ describe('onde nascem', () => {
     for (const [w, h] of [[1440, 900], [390, 844]] as const) {
       for (let seed = 1; seed <= 6; seed++) {
         const s = setup(w, h, seed);
+        s.frame.dt = 1 / 30;
         for (let corner = 0; corner < 4; corner++) {
           movePointer(corner & 1 ? w : 0, corner & 2 ? h : 0);
           let n = 0;
           s.step(6, () => {
-            if (n++ % 20) return;
+            if (n++ % 10) return;
             for (const mesh of s.meshes) for (const p of problems(s, outline(s, mesh))) found.add(`${w}, ${seed}: ${mesh.name}, ${p}`);
           });
         }
@@ -211,10 +229,10 @@ describe('onde nascem', () => {
   });
 });
 
-describe('na mão', () => {
-  const onSea = (s: Setup) => s.meshes.findIndex((mesh) => mesh.position.y < 10);
-  const middle = (s: Setup, i: number) => toScreen(s, point.copy(s.meshes[i]!.position));
+const onSea = (s: Setup) => s.meshes.findIndex((mesh) => mesh.position.y < 10);
+const middle = (s: Setup, i: number) => toScreen(s, point.copy(s.meshes[i]!.position));
 
+describe('na mão', () => {
   it('o dedo acerta com 26 px de folga, e não mais que isso', () => {
     for (const [w, h] of [[1440, 900], [390, 844]] as const) {
       const s = setup(w, h, 2);
@@ -313,6 +331,70 @@ describe('na mão', () => {
     s.step(2);
     expect(s.taps).toEqual([0.7]);
   });
+});
+
+describe('com a câmera solta', () => {
+  /** A pessoa passa a mandar na câmera: o espaço para de posicioná-la. */
+  const walk = (s: Setup, x: number, y: number, z: number, to = new Vector3(0, 0, -10)) => {
+    s.space.update = () => {};
+    s.camera.position.set(x, y, z);
+    s.camera.lookAt(to);
+    s.camera.updateMatrixWorld();
+  };
+  const places = (s: Setup) => s.meshes.map((mesh) => [mesh.position.x, mesh.position.z]);
+
+  it('ninguém sai do lugar quando ela gira, sobe ou chega perto', () => {
+    const s = setup(1440, 900, 2);
+    s.step(2);
+    const before = places(s);
+    const heights = s.meshes.map((mesh) => mesh.position.y);
+    for (const [x, y, z] of [[70, 20, -10], [0, 90, -9], [-20, 12, -70], [4, 6, 6]] as const) {
+      walk(s, x, y, z);
+      s.step(8);
+    }
+    places(s).forEach(([x, z], i) => expect(Math.hypot(x! - before[i]![0]!, z! - before[i]![1]!)).toBeLessThan(0.5));
+    s.meshes.forEach((mesh, i) => expect(Math.abs(mesh.position.y - heights[i]!)).toBeLessThan(6));
+  });
+
+  it('girar o celular com a câmera solta também não os tira do lugar', () => {
+    const s = setup(1440, 900, 2);
+    s.step(2);
+    const before = places(s);
+    s.resize(390, 844);
+    walk(s, 70, 30, -10);
+    s.step(10);
+    places(s).forEach(([x, z], i) => expect(Math.hypot(x! - before[i]![0]!, z! - before[i]![1]!)).toBeLessThan(0.5));
+  });
+
+  for (const [name, eye] of Object.entries({ 'de lado': [60, 22, -10], 'por trás': [-10, 20, -75], 'de cima': [0, 80, -9] } as const)) {
+    it(`segue o dedo e fica onde foi solto, visto ${name}`, () => {
+      const s = setup(1440, 900, 2);
+      s.step(1);
+      const i = onSea(s);
+      const mesh = s.meshes[i]!;
+      walk(s, eye[0], eye[1], eye[2]);
+      s.step(0.1);
+      const from = middle(s, i);
+      expect(s.objects.pick(from.x, from.y)).toBe(i);
+      const ground = (px: number, py: number) => {
+        const ray = new Vector3((px / 1440) * 2 - 1, 1 - (py / 900) * 2, 0.5).unproject(s.camera).sub(s.camera.position).normalize();
+        return ray.multiplyScalar(-s.camera.position.y / ray.y).add(s.camera.position);
+      };
+      s.objects.dragStart(i);
+      s.objects.dragTo(i, ground(from.x, from.y));
+      s.objects.dragTo(i, ground(820, 620));
+      s.step(2);
+      const at = middle(s, i);
+      expect(Math.hypot(at.x - 820, at.y - 620)).toBeLessThan(60);
+      s.objects.dragEnd(i);
+      s.step(3);
+      const [x, z] = [mesh.position.x, mesh.position.z];
+      expect(mesh.position.y).toBeLessThan(8);
+      walk(s, 40, 30, 60);
+      s.step(6);
+      expect(Math.hypot(mesh.position.x - x, mesh.position.z - z)).toBeLessThan(1);
+    });
+  }
 });
 
 it('ao girar o celular, voltam a lugares livres', () => {

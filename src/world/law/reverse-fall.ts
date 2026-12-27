@@ -1,40 +1,37 @@
 // A lei deste mundo (#555): o que deveria cair, sobe. A chuva sai do mar e acelera rumo ao céu.
 // O JS só escreve onde e quando cada gota nasce; a subida inteira é calculada no vertex shader.
 import {
-  Color,
   DoubleSide,
   DynamicDrawUsage,
   Group,
   InstancedBufferAttribute,
   InstancedBufferGeometry,
   Mesh,
-  PlaneGeometry,
   ShaderMaterial,
   UniformsLib,
   UniformsUtils,
-  Vector2,
-  Vector3,
 } from 'three';
-import type { CreateLaw } from '../../core/contract';
+import { BOUNDS, type CreateLaw } from '../../core/contract';
 import { disposeTree } from '../../core/dispose';
+import { CLEAR, keepWidth, LINE_FRAGMENT, LINE_VERTEX, lineQuad, lineUniforms, RAMP } from '../lines';
 
 /** Segundos de vida, iguais para todas: assim a vaga mais antiga é sempre a primeira a ficar livre. */
 export const DROP_LIFE = 3.4;
-export const DROPS = 1800;
+export const DROPS = 1500;
 const SPLASH_LIFE = 1.7;
 const SPLASH = 40;
 /** Toques que cabem no ar ao mesmo tempo. */
 export const SPLASHES = 12;
 const TOTAL = DROPS + SPLASH * SPLASHES;
 
-/** Faixa de distância da câmera em que chove. */
-const NEAR = 20;
-const FAR = 250;
+/** Chove no mundo inteiro, mais no meio dele, e um tanto em volta de quem olha, que pode estar entre as letras. */
+const WORLD = { x: (BOUNDS.minX + BOUNDS.maxX) / 2, z: (BOUNDS.minZ + BOUNDS.maxZ) / 2, reach: 170 } as const;
+const AROUND = { share: 0.4, reach: 75 } as const;
 
 const MOTION = /* glsl */ `
   attribute vec4 aFrom; // x, y, z e hora em que nasceu
   attribute vec4 aMove; // velocidade inicial e aceleração
-  attribute vec4 aLook; // largura, brilho, vida e raio do anel
+  attribute vec4 aLook; // claridade, força, vida e raio do anel
   uniform float uTime;
   uniform float uLight;
 
@@ -45,98 +42,69 @@ const MOTION = /* glsl */ `
   }
 `;
 
-const HAZE = /* glsl */ `
-  float clearAt(float depth) {
-    float clear = exp(-depth * depth / 32000.0);
-    #ifdef USE_FOG
-      clear *= 1.0 - smoothstep(fogNear, fogFar, depth);
-    #endif
-    return clear;
-  }
-`;
-
 const DROP_VERTEX = /* glsl */ `
-  #include <common>
   #include <fog_pars_fragment>
   ${MOTION}
-  ${HAZE}
-  uniform float uPixel;
+  ${CLEAR}
+  ${LINE_VERTEX}
   uniform float uTrail;
-  varying vec2 vUv;
-  varying float vLight;
-  varying float vRatio;
+  uniform float uWidth;
+  varying float vUp;
+  varying float vTone;
+  varying float vAlpha;
 
   void main() {
+    gl_Position = NOWHERE;
     float age = uTime - aFrom.w;
     float life = aLook.z;
-    if (age <= 0.0 || age >= life) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      return;
-    }
+    if (age <= 0.0 || age >= life) return;
     // O rastro é onde a gota estava há pouco. Ao nascer, ele ainda está preso na água.
     vec3 head = (viewMatrix * vec4(placeAt(age), 1.0)).xyz;
-    float depth = max(-head.z, 0.1);
-    // Respingo vive menos e tem o rastro mais curto; ao longe ele cresce, para ainda ser um traço.
-    float trail = uTrail * (1.0 + depth / 160.0) * min(1.0, 1.4 * life / ${DROP_LIFE.toFixed(1)});
+    // Respingo vive menos e tem o rastro mais curto.
+    float trail = uTrail * min(1.0, 1.4 * life / ${DROP_LIFE.toFixed(1)});
     vec3 tail = (viewMatrix * vec4(placeAt(max(0.0, age - trail)), 1.0)).xyz;
-    vec2 along = head.xy / depth - tail.xy / max(-tail.z, 0.1);
-    float reach = length(along);
-    along = reach > 1e-6 ? along / reach : vec2(0.0, 1.0);
-
-    // Mais fina que um pixel, a gota apaga em vez de tremer.
-    float thin = uPixel * depth;
-    float width = max(aLook.x, thin);
-    float cover = min(1.0, aLook.x / thin);
-
-    vec3 at = mix(tail, head, position.y + 0.5);
-    at.xy += vec2(along.y, -along.x) * position.x * 2.0 * width;
-    at.xy += along * (position.y + 0.5) * width;
-    vUv = vec2(position.x * 2.0, position.y + 0.5);
-    vRatio = length(head - tail) / width + 1.0;
-    vLight = aLook.y * uLight * mix(0.35, 1.0, cover) * clearAt(depth)
-      * smoothstep(0.0, 0.05, age / life) * (1.0 - smoothstep(0.55, 1.0, age / life));
-    gl_Position = projectionMatrix * vec4(at, 1.0);
+    float away = length(head);
+    vUp = position.x;
+    vTone = aLook.x + 0.3 * (uLight - 1.0);
+    // Longe, a linha teria a mesma espessura e a chuva fecharia: ela se apaga. Colada na lente, também.
+    vAlpha = min(1.0, aLook.y * uLight) * exp(-away * away / 26000.0) * clearAt(away) * smoothstep(2.0, 7.0, -head.z)
+      * smoothstep(0.0, 0.03, age / life) * (1.0 - smoothstep(0.6, 1.0, age / life));
+    if (vAlpha > 0.01) gl_Position = lineAt(tail, head, position.x, position.y, uWidth, vec2(0.0, 1.0));
   }
 `;
 
 const DROP_FRAGMENT = /* glsl */ `
-  uniform vec3 uDeep;
-  uniform vec3 uAccent;
-  uniform vec3 uBright;
-  varying vec2 vUv;
-  varying float vLight;
-  varying float vRatio;
+  ${RAMP}
+  ${LINE_FRAGMENT}
+  varying float vUp;
+  varying float vTone;
+  varying float vAlpha;
   void main() {
-    // Lágrima: cabeça redonda e cheia em cima, rastro que afina e some embaixo.
-    float down = (1.0 - vUv.y) * vRatio;
-    float wide = down < 1.0 ? sqrt(max(0.0, down * (2.0 - down))) : mix(0.3, 1.0, vUv.y * vUv.y);
-    float edge = 1.0 - smoothstep(0.45, 1.0, abs(vUv.x) / max(wide, 0.05));
-    float body = pow(vUv.y, 1.7);
-    float head = exp(-down * 0.13) * min(1.0, vRatio * 0.12);
-    vec3 color = mix(uDeep, mix(uAccent, uBright, head), min(1.0, 0.35 * body + head));
-    gl_FragColor = vec4(color, min(1.0, edge * (0.55 * body + 0.6 * head) * vLight));
+    // Um traço reto e, no último quinto, a ponta.
+    float tip = smoothstep(0.78, 0.82, vUp);
+    gl_FragColor = vec4(ramp(min(1.0, vTone * (0.4 + 0.6 * vUp) + 0.45 * tip)), lineCover() * vAlpha * mix(0.3 + 0.5 * vUp, 1.0, tip));
     #include <colorspace_fragment>
   }
 `;
 
 const RING_VERTEX = /* glsl */ `
-  #include <common>
   #include <fog_pars_fragment>
   ${MOTION}
-  ${HAZE}
-  varying vec2 vUv;
-  varying float vLight;
-  varying float vAge;
+  ${CLEAR}
+  varying vec2 vPlace;
+  varying float vTone;
+  varying float vAlpha;
   void main() {
-    vAge = (uTime - aFrom.w) / 1.1;
-    if (vAge <= 0.0 || vAge >= 1.0 || aLook.w <= 0.0) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      return;
-    }
-    vUv = position.xy * 2.0;
-    float size = aLook.w * (0.25 + 1.1 * sqrt(vAge));
-    vec4 at = viewMatrix * vec4(aFrom.xyz + vec3(vUv.x, 0.0, vUv.y) * size, 1.0);
-    vLight = aLook.y * uLight * clearAt(-at.z);
+    float age = (uTime - aFrom.w) / 1.1;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    if (age <= 0.0 || age >= 1.0 || aLook.w <= 0.0) return;
+    vPlace = vec2(position.x * 2.0 - 1.0, position.y) * 1.25;
+    float size = aLook.w * (0.2 + 0.85 * sqrt(age));
+    vec4 at = viewMatrix * vec4(aFrom.xyz + vec3(vPlace.x, 0.0, vPlace.y) * size, 1.0);
+    float away = length(at.xyz);
+    vTone = aLook.x * (1.0 - 0.5 * age);
+    vAlpha = min(1.0, aLook.y * uLight) * (1.0 - age) * exp(-away * away / 26000.0) * clearAt(away);
+    if (vAlpha < 0.01) return;
     // A onda anda debaixo do anel: puxado para a câmera, ele não some dentro dela e fica no mesmo lugar da tela.
     at.xyz *= 1.0 - 2.0 / max(-at.z, 8.0);
     gl_Position = projectionMatrix * at;
@@ -144,41 +112,42 @@ const RING_VERTEX = /* glsl */ `
 `;
 
 const RING_FRAGMENT = /* glsl */ `
-  uniform vec3 uDeep;
-  uniform vec3 uAccent;
-  varying vec2 vUv;
-  varying float vLight;
-  varying float vAge;
+  ${RAMP}
+  uniform float uWidth;
+  uniform float uRatio;
+  varying vec2 vPlace;
+  varying float vTone;
+  varying float vAlpha;
   void main() {
-    float r = length(vUv);
-    float soft = max(fwidth(r) * 1.2, 0.09);
-    float ring = 1.0 - smoothstep(0.0, soft, abs(r - 0.78));
-    // O clarão do instante em que a gota se solta.
-    float flash = exp(-r * r * 5.0) * pow(1.0 - vAge, 5.0) * 1.3;
-    float light = (ring * 0.5 * (1.0 - vAge) * (1.0 - vAge) + flash) * vLight;
-    gl_FragColor = vec4(mix(uDeep, uAccent, min(1.0, 0.35 + flash)), min(1.0, light));
+    float r = length(vPlace);
+    float px = fwidth(r);
+    float cover = clamp(max(1.0, uWidth * uRatio) * 0.5 + 0.5 - abs(r - 1.0) / px, 0.0, 1.0);
+    // Com poucos pixels de raio seria um borrão, e não um anel.
+    cover *= smoothstep(0.7, 0.35, px);
+    if (cover * vAlpha < 0.004) discard;
+    gl_FragColor = vec4(ramp(vTone), cover * vAlpha);
     #include <colorspace_fragment>
   }
 `;
 
-export const createLaw: CreateLaw = ({ scene, camera, renderer, rng: root, world, reducedMotion }) => {
+export const createLaw: CreateLaw = ({ scene, camera, rng: root, world, reducedMotion }) => {
   const rng = root.fork('reverse-fall');
   const splashRng = root.fork('reverse-fall-splash');
   const { matter } = world;
 
   const params = {
-    /** Gotas no ar ao mesmo tempo, numa tela larga e sem música. */
-    drops: 880,
+    /** Gotas no ar ao mesmo tempo, sem música. */
+    drops: 600,
     beatDrops: 1.3,
     riseSpeed: 1,
     dropLength: 1,
-    dropWidth: 1,
-    brightness: 0.95,
+    lineWidth: 1,
+    brightness: 1,
     highShine: 0.7,
     splashSize: 1,
   };
 
-  const quad = new PlaneGeometry(1, 1);
+  const quad = lineQuad();
   const from = new InstancedBufferAttribute(new Float32Array(TOTAL * 4), 4).setUsage(DynamicDrawUsage);
   const move = new InstancedBufferAttribute(new Float32Array(TOTAL * 4), 4).setUsage(DynamicDrawUsage);
   const look = new InstancedBufferAttribute(new Float32Array(TOTAL * 4), 4).setUsage(DynamicDrawUsage);
@@ -195,11 +164,9 @@ export const createLaw: CreateLaw = ({ scene, camera, renderer, rng: root, world
     ...UniformsUtils.clone(UniformsLib.fog),
     uTime: { value: 0 },
     uLight: { value: 1 },
-    uPixel: { value: 0.001 },
+    uWidth: { value: params.lineWidth },
     uTrail: { value: 0.2 },
-    uDeep: { value: new Color(0x3597ff) },
-    uAccent: { value: new Color(0x85c0ff) },
-    uBright: { value: new Color(0xcfe6ff) },
+    ...lineUniforms(),
   };
   const material = (vertexShader: string, fragmentShader: string) =>
     new ShaderMaterial({
@@ -215,18 +182,18 @@ export const createLaw: CreateLaw = ({ scene, camera, renderer, rng: root, world
   const drops = new Mesh(geometry, material(DROP_VERTEX, DROP_FRAGMENT));
   const group = new Group();
   group.name = 'reverse-fall';
-  // Depois da sombra que as letras montadas jogam no fundo: a gota da frente não escurece com ela.
+  // Por último: a chuva passa na frente das outras linhas.
   rings.renderOrder = 1;
   drops.renderOrder = 2;
   rings.frustumCulled = drops.frustumCulled = false;
+  keepWidth(rings, uniforms);
+  keepWidth(drops, uniforms);
   group.add(rings, drops);
   scene.add(group);
 
   const born = from.array as Float32Array;
   const moves = move.array as Float32Array;
   const looks = look.array as Float32Array;
-  const size = new Vector2();
-  const forward = new Vector3();
   let clock = 0;
   let next = 0;
   let owed = 0;
@@ -238,21 +205,26 @@ export const createLaw: CreateLaw = ({ scene, camera, renderer, rng: root, world
     from.needsUpdate = move.needsUpdate = look.needsUpdate = true;
   };
 
-  /** Nasce no mar que a câmera vê. Devolve falso se a vaga ainda está com uma gota no ar. */
+  /** Nasce na superfície do mar. Devolve falso se a vaga ainda está com uma gota no ar. */
   const release = (birth: number): boolean => {
     const at = next * 4;
     if (clock - born[at + 3]! < DROP_LIFE) return false;
     // Sorteia tudo antes de usar: cada gota gasta sempre a mesma quantidade de números.
-    const u = rng.next();
-    const across = rng.range(-1, 1);
+    const near = rng.next() < AROUND.share;
+    const far = rng.next();
+    const angle = rng.range(0, Math.PI * 2);
     const force = rng.next();
     const weight = rng.next();
-    const distance = NEAR + (FAR - NEAR) * u ** 1.35;
-    const half = distance * Math.tan((camera.fov * Math.PI) / 360) * camera.aspect * 1.12 + 3;
-    camera.getWorldDirection(forward);
-    const flat = Math.hypot(forward.x, forward.z) || 1;
-    const x = camera.position.x + (forward.x * distance - forward.z * across * half) / flat;
-    const z = camera.position.z + (forward.z * distance + forward.x * across * half) / flat;
+    const eye = camera.position;
+    let reach = AROUND.reach * Math.sqrt(far);
+    let x = eye.x + Math.cos(angle) * reach;
+    let z = eye.z + Math.sin(angle) * reach;
+    // De muito longe, em volta da câmera já não há mundo.
+    if (!near || Math.hypot(x - WORLD.x, z - WORLD.z) > WORLD.reach) {
+      reach = WORLD.reach * far ** 0.7;
+      x = WORLD.x + Math.cos(angle) * reach;
+      z = WORLD.z + Math.sin(angle) * reach;
+    }
     born[at] = x;
     born[at + 1] = matter?.heightAt(x, z) ?? 0;
     born[at + 2] = z;
@@ -260,8 +232,8 @@ export const createLaw: CreateLaw = ({ scene, camera, renderer, rng: root, world
     moves[at] = moves[at + 2] = 0;
     moves[at + 1] = 1.6 + 1.6 * force;
     moves[at + 3] = 6 + 5 * force;
-    looks[at] = (0.03 + 0.045 * weight * weight) * params.dropWidth;
-    looks[at + 1] = 0.45 + 0.55 * weight;
+    looks[at] = 0.25 + 0.3 * weight;
+    looks[at + 1] = 0.45 + 0.5 * weight;
     looks[at + 2] = DROP_LIFE;
     looks[at + 3] = 0.75 + 0.75 * weight;
     next = (next + 1) % DROPS;
@@ -294,8 +266,9 @@ export const createLaw: CreateLaw = ({ scene, camera, renderer, rng: root, world
         moves[at + 1] = (1.5 + 7 * (1 - out) * force) * power * scale;
         moves[at + 2] = Math.sin(angle) * spread * 0.7;
         moves[at + 3] = (8 + 16 * (1 - out * 0.7) * (0.4 + 0.6 * force)) * power * scale;
-        looks[at] = (0.05 + 0.08 * late * late) * scale;
-        looks[at + 1] = 1.15;
+        // Resposta a um toque: na cor de ação.
+        looks[at] = 0.8 + 0.2 * late;
+        looks[at + 1] = 1;
         looks[at + 2] = SPLASH_LIFE * (0.55 + 0.45 * force);
         looks[at + 3] = onSea && k === 0 ? 3.2 * scale : 0;
       }
@@ -313,8 +286,7 @@ export const createLaw: CreateLaw = ({ scene, camera, renderer, rng: root, world
       beat += (hit - beat) * (1 - Math.exp(-dt / (hit > beat ? 0.06 : 0.3)));
       high += (Math.min(1, Math.max(0, audio.high)) - high) * (1 - Math.exp(-dt / 0.18));
 
-      // Em pé cabe menos chuva: conta por largura de tela, não por mundo.
-      const share = Math.min(1.15, 0.3 + 0.45 * camera.aspect) * (reducedMotion ? 0.6 : 1);
+      const share = reducedMotion ? 0.6 : 1;
       owed += ((params.drops * share * (1 + params.beatDrops * beat)) / DROP_LIFE) * step;
       const count = Math.floor(owed);
       owed -= count;
@@ -328,8 +300,7 @@ export const createLaw: CreateLaw = ({ scene, camera, renderer, rng: root, world
       uniforms.uTime.value = clock;
       uniforms.uLight.value = params.brightness * (1 + params.highShine * high);
       uniforms.uTrail.value = 0.2 * params.dropLength;
-      renderer.getSize(size);
-      uniforms.uPixel.value = (1.15 * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(1, size.y);
+      uniforms.uWidth.value = params.lineWidth;
     },
     dispose: () => disposeTree(group),
   };
