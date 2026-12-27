@@ -1,6 +1,10 @@
 import { expect, test } from '@playwright/test';
 import { drawGesture, watchErrors } from './helpers';
 
+// Por software, o tempo de cada quadro depende dos pixels: tela pequena, porque aqui não se julga a imagem.
+test.use({ viewport: { width: 560, height: 360 } });
+test.setTimeout(240_000);
+
 test('do gesto ao mundo, e de novo, sem erro no console', async ({ page }) => {
   const errors = watchErrors(page);
   await page.goto('/');
