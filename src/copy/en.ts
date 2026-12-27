@@ -26,4 +26,9 @@ export const copy = {
     hintDraw: 'Draw on the water',
     hintAgain: 'Call another universe',
   },
+  // #515
+  actions: {
+    world:
+      'Universe. Arrow keys choose a letter or an object, Enter or Space taps it. Shift with the arrow keys looks around, plus and minus move closer or away, Home returns to the front.',
+  },
 } as const;
