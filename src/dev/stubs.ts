@@ -14,6 +14,7 @@ import {
   Object3D,
   PlaneGeometry,
   Raycaster,
+  Spherical,
   Vector2,
   Vector3,
 } from 'three';
@@ -39,6 +40,16 @@ export const createSpaceStub: CreateSpace = ({ scene, camera, renderer }) => {
   root.add(new AmbientLight(0xffffff, 1), sun);
   scene.add(root);
   const layout = Array.from({ length: 16 }, () => ({ x: 0, z: 0, scale: 1 }));
+  const home = new Vector3();
+  const target = new Vector3(0, 0, -8);
+  const view = new Spherical();
+  const offset = new Vector3();
+  const place = () => {
+    view.makeSafe();
+    camera.position.copy(target).add(offset.setFromSpherical(view));
+    camera.lookAt(target);
+    camera.updateMatrixWorld();
+  };
 
   const resize = (w: number, h: number) => {
     const portrait = h > w;
@@ -52,9 +63,9 @@ export const createSpaceStub: CreateSpace = ({ scene, camera, renderer }) => {
       slot.scale = 1;
     });
     const half = Math.tan((camera.fov * Math.PI) / 360) * (w / h);
-    camera.position.set(0, 24, (perRow * 7 * 0.55) / half);
-    camera.lookAt(0, 0, -8);
-    camera.updateMatrixWorld();
+    home.set(0, 24, (perRow * 7 * 0.55) / half);
+    view.setFromVector3(offset.copy(home).sub(target));
+    place();
   };
   const size = renderer.getSize(new Vector2());
   resize(size.x, size.y);
@@ -64,6 +75,19 @@ export const createSpaceStub: CreateSpace = ({ scene, camera, renderer }) => {
     moonDirection: new Vector3(0.3, 0.35, -0.9).normalize(),
     layout,
     resize,
+    orbit(dx, dy) {
+      view.theta -= dx * 3;
+      view.phi = Math.min(1.45, Math.max(0.2, view.phi - dy * 3));
+      place();
+    },
+    zoom(amount) {
+      view.radius = Math.min(260, Math.max(25, view.radius * 0.85 ** amount));
+      place();
+    },
+    recenter() {
+      view.setFromVector3(offset.copy(home).sub(target));
+      place();
+    },
     update() {},
     dispose: () => disposeTree(root),
   };
