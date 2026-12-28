@@ -6,38 +6,35 @@ const open = async (page: Page, query: string) => {
   await page.waitForFunction(() => document.documentElement.dataset.ready);
 };
 
-test('na linha do horizonte o céu tem exatamente a cor da neblina, nos cinco horários', async ({ page }) => {
+test('sem céu desenhado: o fundo é o azul do shell, de qualquer ângulo e a qualquer hora', async ({ page }) => {
   const errors = watchErrors(page);
-  await open(page, 't=0&seed=3');
-  const result = await page.evaluate(() => {
-    const { stage, world, advance } = window.__piece!;
-    world.matter.dispose(); // o mar plano cobriria a linha
-    const canvas = document.createElement('canvas');
-    canvas.width = innerWidth;
-    canvas.height = innerHeight;
-    const flat = canvas.getContext('2d', { willReadFrequently: true })!;
-    return [3, 8, 14, 18.5, 22].map((hour) => {
-      world.space.params!.hour = hour;
-      advance(1 / 60);
-      flat.drawImage(stage.renderer.domElement, 0, 0, innerWidth, innerHeight);
-      const far = stage.camera.position.clone();
-      far.z -= 1000;
-      const line = Math.floor(((1 - far.project(stage.camera).y) / 2) * innerHeight);
-      const read = (y: number, x = innerWidth / 2) => [...flat.getImageData(x, y, 1, 1).data.slice(0, 3)];
-      return { hour, wanted: world.space.horizonColor.getHex(), below: read(line + 3), above: read(line - 3), top: read(4, 8) };
+  for (const hour of [3, 14]) {
+    await open(page, `t=0&seed=3&hour=${hour}`);
+    const { colors, shell, calls } = await page.evaluate(() => {
+      const { stage, world, advance } = window.__piece!;
+      for (const piece of [world.matter, world.letters, world.objects]) piece.dispose();
+      const gl = stage.renderer.getContext();
+      const { drawingBufferWidth: w, drawingBufferHeight: h } = gl;
+      const pixels = new Uint8Array(w * h * 4);
+      const colors = new Set<string>();
+      for (const [dx, dy] of [[0, 0], [0.5, 0.1], [0.6, 0.6]] as const) {
+        world.space.orbit(dx, dy);
+        advance(1 / 60);
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        for (let i = 0; i < pixels.length; i += 4) colors.add(`rgb(${pixels[i]}, ${pixels[i + 1]}, ${pixels[i + 2]})`);
+      }
+      return { colors: [...colors], shell: 'rgb(2, 62, 125)', calls: stage.renderer.info.render.calls };
     });
-  });
-  for (const { hour, wanted, below, above, top } of result) {
-    const rgb = [wanted >> 16, (wanted >> 8) & 255, wanted & 255];
-    expect(below, `às ${hour}h`).toEqual(rgb);
-    above.forEach((v, i) => expect(Math.abs(v - rgb[i]!), `às ${hour}h`).toBeLessThanOrEqual(6));
-    expect(top[2]!, `às ${hour}h`).toBeLessThan(rgb[2]!);
+    expect(colors).toEqual([shell]);
+    expect(calls).toBe(0);
   }
-  expect(new Set(result.map((r) => r.wanted)).size).toBe(5);
+  await page.goto('/');
+  // O shell pinta a página no <html>; o body fica transparente por cima.
+  expect(await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor)).toBe('rgb(2, 62, 125)');
   expect(errors).toEqual([]);
 });
 
-test('com movimento reduzido nada se mexe; sem ele, a cena anda', async ({ page }) => {
+test('com movimento reduzido só a pessoa move a câmera; sem ele, a cena anda', async ({ page }) => {
   // As letras vazias balançam com o tempo; aqui só interessa o espaço.
   const alone = () => window.__piece!.world.letters.dispose();
   await open(page, 't=0&still=1');
@@ -46,6 +43,16 @@ test('com movimento reduzido nada se mexe; sem ele, a cena anda', async ({ page 
   const before = await page.screenshot();
   await page.mouse.move(900, 40);
   await page.evaluate(() => window.__piece!.advance(8));
+  expect((await page.screenshot()).equals(before)).toBe(true);
+  await page.evaluate(() => {
+    window.__piece!.world.space.orbit(0.3, 0.2);
+    window.__piece!.advance(0.1);
+  });
+  expect((await page.screenshot()).equals(before)).toBe(false);
+  await page.evaluate(() => {
+    window.__piece!.world.space.recenter();
+    window.__piece!.advance(0.1);
+  });
   expect((await page.screenshot()).equals(before)).toBe(true);
 
   await open(page, 't=0');

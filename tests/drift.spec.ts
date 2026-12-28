@@ -10,7 +10,7 @@ test('o ponteiro leva um objeto ao céu, ele fica lá, e volta para o mar', asyn
   const look = (i: number) =>
     page.evaluate((i) => {
       const { stage } = window.__piece!;
-      const mesh = stage.scene.getObjectByName('drift')!.children.filter((node) => node.name !== 'reflection')[i]!;
+      const mesh = stage.scene.getObjectByName('drift')!.children[i]!;
       const at = mesh.position.clone().project(stage.camera);
       return { x: ((at.x + 1) / 2) * innerWidth, y: ((1 - at.y) / 2) * innerHeight, height: mesh.position.y };
     }, i);

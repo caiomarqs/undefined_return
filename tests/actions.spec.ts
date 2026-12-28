@@ -786,7 +786,9 @@ test.describe('mundo de verdade', () => {
       Object.assign(window, { seen });
       for (let y = 430; y > 0; y -= 6) {
         for (let x = 200; x < 500; x += 6) {
-          if (letters.pick(x, y) >= 0 && document.elementFromPoint(x, y)?.id === 'world') return { x, y, i: letters.pick(x, y) };
+          // Um objeto na frente da letra ficaria com o arrasto: o teste é da letra.
+          const free = letters.pick(x, y) >= 0 && world()!.objects.pick(x, y) < 0;
+          if (free && document.elementFromPoint(x, y)?.id === 'world') return { x, y, i: letters.pick(x, y) };
         }
       }
       return null;
@@ -795,32 +797,43 @@ test.describe('mundo de verdade', () => {
     const seen = () => page.evaluate(() => (window as unknown as { seen: string[] }).seen);
     const { x, y, i } = start!;
     const to = { x: x > 350 ? x - 120 : x + 120, y: y - 30 };
+    /** Anda o tempo do mundo e devolve o meio da área da tela onde a letra responde. */
+    const centre = (frames: number) =>
+      page.evaluate(
+        ({ i, frames }) => {
+          const { stage, world } = window.__site!;
+          const levels = { playing: false, bass: 0, mid: 0, high: 0, level: 0, beat: 0, bands: new Float32Array(16) };
+          for (let n = 1; n <= frames; n++) {
+            const frame = { dt: 1 / 30, time: n / 30, audio: levels };
+            world()!.matter.update(frame);
+            world()!.letters.update(frame);
+          }
+          stage.render();
+          let [sx, sy, hits] = [0, 0, 0];
+          for (let py = 0; py < innerHeight; py += 4) {
+            for (let px = 0; px < innerWidth; px += 4) {
+              if (world()!.letters.pick(px, py) !== i) continue;
+              sx += px;
+              sy += py;
+              hits++;
+            }
+          }
+          return hits ? { x: sx / hits, y: sy / hits } : null;
+        },
+        { i, frames },
+      );
+    const before = await centre(0);
     await page.mouse.move(x, y);
     await page.mouse.down();
     await page.mouse.move(to.x, to.y, { steps: 5 });
     await page.mouse.up();
     expect(await seen()).toEqual(['dragStart', 'dragEnd']);
-    // Com o tempo do mundo andando, a letra está no lugar novo e responde ali.
-    const found = await page.evaluate(
-      ({ to, i }) => {
-        const { stage, world } = window.__site!;
-        const levels = { playing: false, bass: 0, mid: 0, high: 0, level: 0, beat: 0, bands: new Float32Array(16) };
-        for (let n = 1; n <= 45; n++) {
-          const frame = { dt: 1 / 30, time: n / 30, audio: levels };
-          world()!.matter.update(frame);
-          world()!.letters.update(frame);
-        }
-        stage.render();
-        for (let r = 0; r <= 48; r += 6) {
-          for (let a = 0; a < 6.3; a += 0.4) {
-            if (world()!.letters.pick(to.x + r * Math.cos(a), to.y + r * Math.sin(a)) === i) return r;
-          }
-        }
-        return Infinity;
-      },
-      { to, i },
-    );
-    expect(found).toBeLessThanOrEqual(48);
+    // A letra guarda a distância que tinha do dedo e chega aos poucos: vale o quanto ela andou, não o ponto do dedo.
+    const after = await centre(90);
+    expect(before).not.toBeNull();
+    expect(after).not.toBeNull();
+    const miss = Math.hypot(after!.x - before!.x - (to.x - x), after!.y - before!.y - (to.y - y));
+    expect(miss).toBeLessThanOrEqual(48);
     expect(errors).toEqual([]);
   });
 });

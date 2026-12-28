@@ -1,16 +1,11 @@
 import {
   Color,
-  CustomBlending,
   DataTexture,
   Euler,
   FloatType,
   Group,
-  InstancedBufferGeometry,
   Mesh,
-  OneFactor,
-  OneMinusSrcAlphaFactor,
   type PerspectiveCamera,
-  PlaneGeometry,
   Quaternion,
   RGBAFormat,
   ShaderMaterial,
@@ -19,23 +14,28 @@ import {
   Vector2,
   Vector3,
 } from 'three';
-import { BOUNDS, type CreateLetters, type Gesture, type Space, WORD } from '../../core/contract';
+import type { Font } from 'three/addons/loaders/FontLoader.js';
+import { BOUNDS, type CreateLetters, type Gesture, type Rng, type Space, WORD } from '../../core/contract';
 import { disposeTree } from '../../core/dispose';
-import { ATLAS, buildGeometry, CAP_HEIGHT, DEPTH, glyphContours, shatter, sliceGlyph } from './shatter';
+import { CLEAR, keepWidth, LINE_FRAGMENT, LINE_VERTEX, lineUniforms, RAMP } from '../lines';
+import { dragPoint, isFramed } from '../view';
+import {
+  BACK, BREAK, buildGeometry, CORNER, CURVE, CUT, FACE, glyphContours, RIM, shatter, type Shattered, type Sliced, sliceGlyph,
+} from './shatter';
 
 type Layout = Space['layout'];
 
 const COUNT = WORD.length;
-/** Texels por caco: posição e escala; rotação; luz; centro e raio; sombra. */
-const TEXELS = 5;
+/** Texels por caco: posição e escala; rotação; estado; centro e raio. */
+const TEXELS = 4;
 /** Quanto a letra montada afunda na água, em unidades na escala 1. */
 const DRAFT = 0.7;
 const RISE_SECONDS = 3.8;
 const TREMBLE_SECONDS = 1.6;
 /** Folga do dedo, em pixels. */
 const FINGER = 26;
-/** Daqui para trás, arrastar para cima levanta a letra em vez de afastá-la mais. */
-const FAR_Z = -50;
+/** Das letras até a borda do mundo. */
+const MARGIN = 4;
 
 const RUIN = 0;
 const JOINING = 1;
@@ -115,10 +115,14 @@ export function arrange(
     y: cy + (p.y - (box.y0 + box.y1) / 2) * ky + ((i % 2) - 0.5) * 1e-3,
   }));
 
+  // Na parte mais próxima as letras são maiores que em qualquer outra: mais longe que isto, um par nunca se toca.
+  const widest = unitAt(bottom) * sizeAt(onSea(0, bottom).z) * 1.05;
   for (let round = 0; round < 90; round++) {
     for (let i = 0; i < items.length; i++) {
       for (let j = i + 1; j < items.length; j++) {
-        const [a, b] = [items[i]!, items[j]!];
+        const a = items[i]!;
+        const b = items[j]!;
+        if (Math.abs(b.x - a.x) > widest * 7.4 || Math.abs(b.y - a.y) > widest * 5) continue;
         const y = (a.y + b.y) / 2;
         const unit = unitAt(y) * sizeAt(onSea(0, y).z);
         const [w, h] = [unit * 7.4, unit * 5];
@@ -151,170 +155,176 @@ const READ_SHARD = /* glsl */ `
   vec3 turn(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 `;
 
-const FOG_AMOUNT = /* glsl */ `
-  float fogAmount() {
-    #ifdef USE_FOG
-      #ifdef FOG_EXP2
-        return 1.0 - exp(-fogDensity * fogDensity * vFogDepth * vFogDepth);
-      #else
-        return smoothstep(fogNear, fogFar, vFogDepth);
-      #endif
-    #else
-      return 0.0;
-    #endif
-  }
-`;
-
-const vertexShader = /* glsl */ `
-  #include <fog_pars_vertex>
+// Estado do caco: x música e mão, y quanto está aberto, z clarão do encaixe, w palavra completa.
+const BODY_VERTEX = /* glsl */ `
+  #include <fog_pars_fragment>
   ${READ_SHARD}
+  ${CLEAR}
+  ${RAMP}
+  uniform vec3 uGround;
+  uniform float uWordFill;
   attribute vec4 meta;
-  varying vec3 vPlace;
-  varying vec3 vWorld;
-  varying vec3 vNormal;
-  varying vec2 vAtlas;
-  varying float vKind;
-  varying vec4 vLight;
+  varying vec3 vFill;
 
   void main() {
     int shard = int(meta.x + 0.5);
+    int kind = int(meta.y + 0.5);
+    vec4 place = shardTexel(shard, 0);
+    vec4 state = shardTexel(shard, 2);
+    // Com a letra inteira, a parede da quebra empata em profundidade com a face e pontilharia a emenda.
+    if (kind == ${BREAK} && state.y == 0.0) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    vec4 seen = viewMatrix * vec4(turn(shardTexel(shard, 1), position * place.w) + place.xyz, 1.0);
+    // Chapada e quase da cor do fundo. A quebra é mais clara: é por ela que se vê que a letra está partida.
+    float fill = kind == ${BREAK} ? 0.3 + 0.25 * state.x
+      : kind == ${FACE} ? mix(0.07, uWordFill * (0.8 + 0.4 * state.x), state.w)
+      : kind == ${BACK} ? 0.07 : 0.0;
+    vFill = mix(uGround, uStructure, fill * clearAt(-seen.z));
+    gl_Position = projectionMatrix * seen;
+  }
+`;
+
+const BODY_FRAGMENT = /* glsl */ `
+  varying vec3 vFill;
+  void main() {
+    gl_FragColor = vec4(vFill, 1.0);
+    #include <colorspace_fragment>
+  }
+`;
+
+const EDGE_VERTEX = /* glsl */ `
+  #include <fog_pars_fragment>
+  ${READ_SHARD}
+  ${CLEAR}
+  ${LINE_VERTEX}
+  uniform float uWidth;
+  uniform float uWordWidth;
+  attribute vec3 aFrom;
+  attribute vec3 aTo;
+  attribute vec4 aEdge;
+  attribute vec4 aFlank;
+  varying float vTone;
+  varying float vAlpha;
+
+  void main() {
+    int shard = int(aEdge.x + 0.5);
+    int kind = int(aEdge.z + 0.5);
     vec4 place = shardTexel(shard, 0);
     vec4 spin = shardTexel(shard, 1);
-    vLight = shardTexel(shard, 2);
-    vPlace = position;
-    vKind = meta.y;
-    vNormal = turn(spin, normal);
-    vWorld = turn(spin, position * place.w) + place.xyz;
-    vec2 cell = vec2(mod(meta.z, ${ATLAS.columns}.0), floor(meta.z / ${ATLAS.columns}.0));
-    vec2 inside = (position.xy - vec2(${ATLAS.x.toFixed(2)}, ${ATLAS.y.toFixed(2)}))
-      / vec2(${ATLAS.width.toFixed(2)}, ${ATLAS.height.toFixed(2)});
-    vAtlas = (cell + inside) / vec2(${ATLAS.columns}.0, ${ATLAS.rows}.0);
-    vec4 mvPosition = viewMatrix * vec4(vWorld, 1.0);
-    gl_Position = projectionMatrix * mvPosition;
-    // Com a letra inteira, a parede da quebra empata em profundidade com a face e pontilha a emenda.
-    if (meta.y > 1.5 && vLight.y == 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    #include <fog_vertex>
-  }
-`;
+    vec4 state = shardTexel(shard, 2);
+    vec3 a = turn(spin, aFrom * place.w) + place.xyz;
+    vec3 b = turn(spin, aTo * place.w) + place.xyz;
 
-const fragmentShader = /* glsl */ `
-  #include <common>
-  #include <fog_pars_fragment>
-  uniform sampler2D uAtlas;
-  uniform vec3 uBase;
-  uniform vec3 uAccent;
-  uniform vec3 uBright;
-  uniform vec3 uHorizon;
-  uniform vec3 uMoon;
-  varying vec3 vPlace;
-  varying vec3 vWorld;
-  varying vec3 vNormal;
-  varying vec2 vAtlas;
-  varying float vKind;
-  // x: brilho, y: quanto está aberto, z: clarão da emenda, w: altura da luz da música
-  varying vec4 vLight;
-  ${FOG_AMOUNT}
-
-  float hash(vec3 p) {
-    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
-    p += dot(p, p.yxz + 33.33);
-    return fract((p.x + p.y) * p.z);
-  }
-  float grain(vec3 p) {
-    vec3 i = floor(p);
-    vec3 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(
-      mix(mix(hash(i), hash(i + vec3(1, 0, 0)), f.x), mix(hash(i + vec3(0, 1, 0)), hash(i + vec3(1, 1, 0)), f.x), f.y),
-      mix(mix(hash(i + vec3(0, 0, 1)), hash(i + vec3(1, 0, 1)), f.x), mix(hash(i + vec3(0, 1, 1)), hash(i + vec3(1, 1, 1)), f.x), f.y),
-      f.z);
-  }
-
-  void main() {
-    vec3 n = normalize(vNormal);
-    vec3 eye = normalize(cameraPosition - vWorld);
-    float glow = vLight.x;
-    float open = vLight.y;
-    float flash = vLight.z;
-    float rough = grain(vPlace * 2.6 + 11.0) * 0.5 + grain(vPlace * 5.5) * 0.5;
-
-    // Pedra fosca: luz difusa larga pela frente, lua por trás, céu em cima e mar embaixo.
-    float key = max(dot(n, normalize(vec3(-0.35, 0.5, 0.8))), 0.0);
-    float moon = max(dot(n, uMoon), 0.0);
-    float rim = pow(1.0 - max(dot(n, eye), 0.0), 3.0) * (0.35 + 0.65 * max(dot(-eye, uMoon), 0.0));
-    vec3 color = uBase * (0.1 + 0.85 * key * key + 0.08 * n.y) * (0.84 + 0.28 * rough);
-    color += mix(uBase, uAccent, 0.4) * (moon * 0.4 + rim * 0.25);
-    // Perto da água a pedra está molhada e mais escura.
-    color *= mix(0.5, 1.0, smoothstep(-0.2, 1.7, vWorld.y + rough * 0.7));
-
-    vec2 far = texture2D(uAtlas, vAtlas).rg;
-    if (vKind < 1.5) {
-      float edge = vKind < 0.5 ? 1.0 - smoothstep(0.02, 0.13, far.g) : 0.0;
-      color += mix(uBase, uAccent, 0.5) * edge * (0.1 + 0.2 * key);
-      // A luz de dentro vaza pela borda da quebra.
-      color += mix(uBase, uAccent, 0.35) * exp(-far.r * 3.6) * open * glow * (0.6 + 0.8 * rough);
-      color += uBright * exp(-far.r * 13.0) * flash;
-      // Montada, a letra se enche de luz conforme a banda dela.
-      float level = vPlace.y / ${CAP_HEIGHT.toFixed(1)};
-      float fill = 1.0 - smoothstep(vLight.w * 1.3 - 0.6, vLight.w * 1.3 + 0.1, level);
-      color += mix(uBase, uAccent, 0.45) * fill * vLight.w * (1.0 - open) * (0.55 + 0.25 * rough);
-    } else {
-      float depth = 1.0 - abs(vPlace.z) / ${(DEPTH / 2).toFixed(3)};
-      float vein = 1.0 - abs(grain(vPlace * vec3(2.2, 2.2, 1.3) + 4.0) * 2.0 - 1.0);
-      float heat = glow * (0.75 + 0.95 * smoothstep(0.0, 0.7, depth) + 0.9 * pow(vein, 6.0)) + flash * 0.8;
-      float facet = 0.5 + 0.5 * abs(dot(n, eye));
-      vec3 inner = mix(uBase, uAccent, smoothstep(0.35, 0.95, heat));
-      inner = mix(inner, uBright, smoothstep(0.85, 1.5, heat));
-      color = color * 0.35 + inner * facet * (0.25 + 0.85 * min(heat, 1.15));
+    if (kind == ${CURVE}) {
+      // Numa curva não há aresta: a linha é onde ela vira de costas, e muda de lugar com quem olha.
+      vec3 look = cameraPosition - (a + b) * 0.5;
+      if (dot(turn(spin, vec3(aFlank.xy, 0.0)), look) * dot(turn(spin, vec3(aFlank.zw, 0.0)), look) >= 0.0) {
+        gl_Position = NOWHERE;
+        return;
+      }
     }
 
-    color = mix(color, uHorizon, fogAmount());
-    gl_FragColor = vec4(min(color, uBright), 1.0);
+    // Em voo o caco esquenta. No encaixe, um clarão curto, e a letra fica na cor de forma.
+    float shut = 1.0 - state.y * state.y;
+    float hot = 0.95 * smoothstep(0.03, 0.35, shut) * step(1e-6, state.y);
+    float music = state.x;
+    // Quanto a borda da frente está de frente. Vista do avesso, ela é só mais uma linha atrás da letra.
+    float front = kind == ${RIM} ? smoothstep(-0.02, 0.1, dot(turn(spin, vec3(0.0, 0.0, 1.0)), normalize(cameraPosition - a))) : 0.0;
+    if (kind >= ${CUT}) {
+      vTone = max(0.32 + 0.3 * music, hot);
+      // Some quando os cacos dos dois lados se encaixam.
+      float open = max(state.y, shardTexel(int(aEdge.y + 0.5), 2).y);
+      vAlpha = max(smoothstep(0.02, 0.2, open), smoothstep(0.2, 0.75, state.z));
+    } else {
+      float whole = state.y == 0.0 ? 1.0 : 0.0;
+      float rest = mix(0.14 + 0.34 * music, 0.42 + 0.5 * music, whole);
+      // Na palavra, a frente é a coisa mais clara do mundo. O avesso fica na cor de forma.
+      rest = mix(rest, mix(0.36 + 0.2 * music, 0.86 + 0.14 * music, front), state.w);
+      vTone = max(rest, hot);
+      vAlpha = 1.0;
+    }
+    vTone = min(1.0, vTone + state.z);
+
+    float width = mix(uWidth, uWordWidth * (0.9 + 0.25 * music), front * state.w) * (1.0 + 0.5 * state.z);
+    // Em cada ponta: 0 segue reta, 1 fecha uma quina, 2 é uma quina só enquanto o caco está solto.
+    vec2 cap = min(vec2(mod(aEdge.w + 0.5, 3.0), (aEdge.w + 0.5) / 3.0), vec2(2.99));
+    cap = vec2(int(cap.x) == 1 || int(cap.x) == 2 && state.y > 0.0, int(cap.y) == 1 || int(cap.y) == 2 && state.y > 0.0);
+    vec3 p = (viewMatrix * vec4(a, 1.0)).xyz;
+    vec3 q = (viewMatrix * vec4(b, 1.0)).xyz;
+    vAlpha *= clearAt(-0.5 * (p.z + q.z));
+    if (vAlpha < 0.004) {
+      gl_Position = NOWHERE;
+      return;
+    }
+    gl_Position = lineAt(p, q, position.x, position.y, width, cap);
+  }
+`;
+
+const EDGE_FRAGMENT = /* glsl */ `
+  ${RAMP}
+  ${LINE_FRAGMENT}
+  varying float vTone;
+  varying float vAlpha;
+  void main() {
+    gl_FragColor = vec4(ramp(vTone), lineCover() * vAlpha);
     #include <colorspace_fragment>
   }
 `;
 
-const haloVertex = /* glsl */ `
-  #include <fog_pars_vertex>
-  ${READ_SHARD}
-  varying vec2 vUv;
-  varying float vPower;
-  varying float vShade;
-  void main() {
-    vec4 light = shardTexel(gl_InstanceID, 2);
-    vec4 center = shardTexel(gl_InstanceID, 3);
-    vUv = uv * 2.0 - 1.0;
-    vPower = light.y * light.x * 0.09 + light.z * 0.22;
-    vec4 mvPosition = viewMatrix * vec4(center.xyz, 1.0);
-    // A palavra completa escurece o que está atrás dela, para não se perder no reflexo da lua.
-    vShade = shardTexel(gl_InstanceID, 4).x;
-    mvPosition.z -= vShade * 3.0;
-    mvPosition.xy += position.xy * center.w * (3.2 + light.z);
-    gl_Position = vPower + vShade > 0.003 ? projectionMatrix * mvPosition : vec4(2.0, 2.0, 2.0, 1.0);
-    #include <fog_vertex>
-  }
-`;
+// ---------------------------------------------------------------------------
+// O corte
 
-const haloFragment = /* glsl */ `
-  #include <common>
-  #include <fog_pars_fragment>
-  uniform vec3 uAccent;
-  uniform vec3 uDeep;
-  uniform float uShade;
-  varying vec2 vUv;
-  varying float vPower;
-  varying float vShade;
-  ${FOG_AMOUNT}
-  void main() {
-    float fall = max(1.0 - length(vUv), 0.0);
-    float clear = 1.0 - fogAmount();
-    float dark = clamp(smoothstep(0.0, 0.75, fall) * vShade * uShade, 0.0, 1.0) * clear;
-    gl_FragColor = vec4(uAccent * fall * fall * fall * vPower * clear, 1.0);
-    #include <colorspace_fragment>
-    // Alfa pré-multiplicado: a mesma passada soma luz e escurece.
-    gl_FragColor = vec4(gl_FragColor.rgb + uDeep * dark, dark);
-  }
-`;
+/** Fatiar as nove letras não depende da semente: uma vez por fonte. */
+const glyphs = new WeakMap<Font, Map<string, Sliced>>();
+const glyphOf = (font: Font, char: string): Sliced => {
+  let known = glyphs.get(font);
+  if (!known) glyphs.set(font, (known = new Map()));
+  let glyph = known.get(char);
+  if (!glyph) known.set(char, (glyph = sliceGlyph(glyphContours(font, char))));
+  return glyph;
+};
+
+interface Cut {
+  font: Font;
+  key: number;
+  letters: Shattered[];
+  geometry: ReturnType<typeof buildGeometry> | null;
+}
+/** O corte adiantado para o próximo mundo. */
+let ready: Cut | null = null;
+
+const keyOf = (rng: Rng): number => rng.fork('ruin').fork('cut').next();
+/** Um passo do corte: uma letra ou, no fim, a geometria. Falso quando já não falta nada. */
+const cutStep = (cut: Cut, rng: Rng): boolean => {
+  const i = cut.letters.length;
+  if (i < COUNT) cut.letters.push(shatter(glyphOf(cut.font, WORD[i]!), rng.fork('ruin').fork(`cut-${i}`)));
+  else cut.geometry ??= buildGeometry(cut.letters);
+  return cut.geometry === null;
+};
+
+/**
+ * Adianta o corte do próximo mundo, enquanto a pessoa ainda desenha. `rng` é o mesmo que o mundo vai receber.
+ * Cada chamada do que ela devolve faz um pedaço de poucos milissegundos e diz se ainda falta. Pode parar no meio:
+ * o mundo termina sozinho, e com outra semente apenas não aproveita.
+ */
+export function prepareLetters(font: Font, rng: Rng): () => boolean {
+  const cut: Cut = { font, key: keyOf(rng), letters: [], geometry: null };
+  ready?.geometry?.body.dispose();
+  ready?.geometry?.edges.dispose();
+  ready = cut;
+  return () => ready === cut && cutStep(cut, rng);
+}
+
+/** Usa o corte adiantado, se for deste mundo. Cada um serve uma vez só, porque o mundo o destrói ao sair. */
+function takeCut(font: Font, rng: Rng): { letters: Shattered[]; geometry: ReturnType<typeof buildGeometry> } {
+  const key = keyOf(rng);
+  const cut: Cut = ready?.font === font && ready.key === key ? ready : { font, key, letters: [], geometry: null };
+  if (cut === ready) ready = null;
+  while (cutStep(cut, rng));
+  return { letters: cut.letters, geometry: cut.geometry! };
+}
 
 /** Um caco: onde se encaixa na letra e onde descansa em ruína. */
 interface Piece {
@@ -380,6 +390,8 @@ interface Letter {
   dragX: number;
   dragZ: number;
   dragLift: number;
+  /** Distância até a câmera quando foi pega. */
+  grab: number;
   // Molas do tranco: altura, balanço lateral e para a frente.
   dip: number;
   vDip: number;
@@ -409,14 +421,14 @@ export const createLetters: CreateLetters = (ctx, font) => {
     scatter: 1,
     floatHeight: 1,
     glow: 1,
-    wordShade: 0.8,
+    lineWidth: 1.3,
+    wordLineWidth: 2.4,
+    wordFill: 0.55,
     dragSpeed: 8,
     currentPush: 1.6,
   };
 
-  const sliced = new Map([...new Set(WORD)].map((char) => [char, sliceGlyph(glyphContours(font, char))]));
-  const broken = [...WORD].map((char, i) => shatter(sliced.get(char)!, rng.fork(`cut-${i}`)));
-  const { geometry, atlas } = buildGeometry(broken);
+  const { letters: broken, geometry } = takeCut(font, ctx.rng);
 
   const pieces: Piece[] = [];
   const letters: Letter[] = broken.map((letter, i) => {
@@ -494,6 +506,7 @@ export const createLetters: CreateLetters = (ctx, font) => {
       dragX: 0,
       dragZ: 0,
       dragLift: 0,
+      grab: 0,
       dip: 0,
       vDip: 0,
       roll: 0,
@@ -507,58 +520,46 @@ export const createLetters: CreateLetters = (ctx, font) => {
   const data = new Float32Array(pieces.length * TEXELS * 4);
   const shards = new DataTexture(data, TEXELS, pieces.length, RGBAFormat, FloatType);
   shards.needsUpdate = true;
-  const accent = new Color(0x85c0ff);
   const uniforms = {
     ...UniformsUtils.clone(UniformsLib.fog),
+    ...lineUniforms(),
     uShards: { value: shards },
-    uAccent: { value: accent },
+    uGround: { value: space.horizonColor },
+    uWidth: { value: params.lineWidth },
+    uWordWidth: { value: params.wordLineWidth },
+    uWordFill: { value: params.wordFill },
   };
   const root = new Group();
+  root.name = 'ruin';
   const body = new Mesh(
-    geometry,
+    geometry.body,
     new ShaderMaterial({
-      vertexShader,
-      fragmentShader,
+      vertexShader: BODY_VERTEX,
+      fragmentShader: BODY_FRAGMENT,
       fog: true,
-      uniforms: {
-        ...uniforms,
-        uAtlas: { value: atlas },
-        uBase: { value: new Color(0x3597ff) },
-        uBright: { value: new Color(0xcfe6ff) },
-        uHorizon: { value: space.horizonColor },
-        uMoon: { value: space.moonDirection },
-      },
+      uniforms,
+      // Atrás das próprias arestas, para a face não comer metade da espessura delas.
+      polygonOffset: true,
+      polygonOffsetFactor: 2,
+      polygonOffsetUnits: 2,
     }),
   );
-  const quad = new PlaneGeometry(1, 1);
-  const cloud = new InstancedBufferGeometry();
-  cloud.index = quad.index;
-  cloud.setAttribute('position', quad.getAttribute('position'));
-  cloud.setAttribute('uv', quad.getAttribute('uv'));
-  cloud.instanceCount = pieces.length;
-  const halo = new Mesh(
-    cloud,
+  const edges = new Mesh(
+    geometry.edges,
     new ShaderMaterial({
-      vertexShader: haloVertex,
-      fragmentShader: haloFragment,
+      vertexShader: EDGE_VERTEX,
+      fragmentShader: EDGE_FRAGMENT,
       fog: true,
-      uniforms: {
-        ...uniforms,
-        // Já em sRGB, porque entra depois da conversão de cor.
-        uDeep: { value: new Vector3(0.0, 0.17, 0.4) },
-        uShade: { value: 0 },
-      },
-      blending: CustomBlending,
-      blendSrc: OneFactor,
-      blendDst: OneMinusSrcAlphaFactor,
-      depthWrite: false,
+      uniforms,
       transparent: true,
+      depthWrite: false,
     }),
   );
+  keepWidth(edges, uniforms);
   // As posições vivem na textura, então o three.js não sabe onde as letras estão.
   body.frustumCulled = false;
-  halo.frustumCulled = false;
-  root.add(body, halo);
+  edges.frustumCulled = false;
+  root.add(body, edges);
   scene.add(root);
 
   const listeners: (() => void)[] = [];
@@ -578,6 +579,10 @@ export const createLetters: CreateLetters = (ctx, font) => {
     return mark;
   };
   const settle = (first: boolean) => {
+    // O traço da pessoa se encaixa na tela em que o mundo nasceu. Vista de outro lado, a ruína fica onde está,
+    // e só se arruma para uma tela nova quando a câmera volta.
+    if (!first && !isFramed(camera, layout)) return;
+    layoutMark = markOf();
     const homes = arrange(gesture.spots, layout, camera);
     homes.forEach((home, i) => {
       const letter = letters[i]!;
@@ -587,14 +592,12 @@ export const createLetters: CreateLetters = (ctx, font) => {
       letter.home = home;
       if (first) [letter.x, letter.z] = [home.x, home.z];
     });
-    layoutMark = markOf();
   };
   settle(true);
 
   // Reaproveitados a cada quadro.
   const point = new Vector3();
   const ray = new Vector3();
-  const ahead = new Vector3();
   const flow = new Vector2();
   const euler = new Euler();
   const letterTurn = new Quaternion();
@@ -604,15 +607,6 @@ export const createLetters: CreateLetters = (ctx, font) => {
   const offset = new Vector3();
   const whole = new Vector3();
   const origin = new Vector3();
-
-  /** Meia largura visível em `z`: uma letra fora da tela nunca mais seria tocada. */
-  const reachX = (z: number, scale: number): number => {
-    camera.getWorldDirection(ahead);
-    const depth = -camera.position.y * ahead.y + (z - camera.position.z) * ahead.z;
-    const half = depth * Math.tan((camera.fov * Math.PI) / 360) * camera.aspect - 3.2 * scale;
-    return clamp(half, 4, BOUNDS.maxX - 4);
-  };
-  const nearZ = (): number => Math.min(BOUNDS.maxZ - 4, camera.position.z - 18);
 
   const assemble = (letter: Letter, distance: number) => {
     if (letter.state === WHOLE) {
@@ -679,9 +673,8 @@ export const createLetters: CreateLetters = (ctx, font) => {
         letter.restX += flow.x * params.currentPush * dt;
         letter.restZ += flow.y * params.currentPush * dt;
       }
-      letter.restZ = clamp(letter.restZ, BOUNDS.minZ + 4, nearZ());
-      const reach = reachX(letter.restZ, letter.scale);
-      letter.restX = clamp(letter.restX, -reach, reach);
+      letter.restX = clamp(letter.restX, BOUNDS.minX + MARGIN, BOUNDS.maxX - MARGIN);
+      letter.restZ = clamp(letter.restZ, BOUNDS.minZ + MARGIN, BOUNDS.maxZ - MARGIN);
     }
     const x = letter.held ? letter.dragX : letter.inWord ? slot.x : letter.restX;
     const z = letter.held ? letter.dragZ : letter.inWord ? slot.z : letter.restZ;
@@ -738,6 +731,34 @@ export const createLetters: CreateLetters = (ctx, font) => {
     }
   };
 
+  const pick = (clientX: number, clientY: number): number => {
+    const box = renderer.domElement.getBoundingClientRect();
+    const perUnit = box.height / 2 / Math.tan((camera.fov * Math.PI) / 360);
+    // De frente as letras estão espalhadas pela tela. De lado ou de cima elas se cobrem, e aí a da frente leva vantagem.
+    const spread = isFramed(camera, layout);
+    let best = -1;
+    let bestScore = Infinity;
+    for (let k = 0; k < pieces.length; k++) {
+      const at = k * TEXELS * 4 + 12;
+      point.set(data[at]!, data[at + 1]!, data[at + 2]!).applyMatrix4(camera.matrixWorldInverse);
+      const depth = -point.z;
+      if (depth < 1) continue;
+      const radius = (data[at + 3]! * 0.75 * perUnit) / depth;
+      point.applyMatrix4(camera.projectionMatrix);
+      const x = box.left + ((point.x + 1) / 2) * box.width;
+      const y = box.top + ((1 - point.y) / 2) * box.height;
+      const distance = Math.hypot(clientX - x, clientY - y);
+      if (distance - radius > FINGER) continue;
+      // Dentro de vários cacos, ganha o de centro mais perto; fora de todos, o de borda mais perto.
+      const score = (Math.max(0, distance - radius) * 10 + distance) * (spread ? 1 : depth);
+      if (score < bestScore) {
+        bestScore = score;
+        best = pieces[k]!.letter;
+      }
+    }
+    return best;
+  };
+
   return {
     params,
     count: COUNT,
@@ -752,9 +773,13 @@ export const createLetters: CreateLetters = (ctx, font) => {
       ray.copy(at).sub(eye);
       const reach = ray.length() || 1;
       ray.divideScalar(reach);
-      let touched: Letter | null = null;
+      // A mesma letra que o dedo pegaria: senão, tocar numa poderia montar só a vizinha.
+      point.copy(at).project(camera);
+      const box = renderer.domElement.getBoundingClientRect();
+      const under = pick(box.left + ((point.x + 1) / 2) * box.width, box.top + ((1 - point.y) / 2) * box.height);
+      let touched: Letter | null = letters[under] ?? null;
       let nearest = Infinity;
-      letters.forEach((letter) => {
+      if (!touched) letters.forEach((letter) => {
         const { scale } = letter;
         point.set(letter.x, letter.lift + letter.tall * scale * 0.6, letter.z).sub(eye);
         const along = clamp(point.dot(ray), 0, reach);
@@ -771,31 +796,7 @@ export const createLetters: CreateLetters = (ctx, font) => {
       }
     },
 
-    pick(clientX, clientY) {
-      const box = renderer.domElement.getBoundingClientRect();
-      const perUnit = box.height / 2 / Math.tan((camera.fov * Math.PI) / 360);
-      let best = -1;
-      let bestScore = Infinity;
-      for (let k = 0; k < pieces.length; k++) {
-        const at = k * TEXELS * 4 + 12;
-        point.set(data[at]!, data[at + 1]!, data[at + 2]!).applyMatrix4(camera.matrixWorldInverse);
-        const depth = -point.z;
-        if (depth < 1) continue;
-        const radius = (data[at + 3]! * 0.75 * perUnit) / depth;
-        point.applyMatrix4(camera.projectionMatrix);
-        const x = box.left + ((point.x + 1) / 2) * box.width;
-        const y = box.top + ((1 - point.y) / 2) * box.height;
-        const distance = Math.hypot(clientX - x, clientY - y);
-        if (distance - radius > FINGER) continue;
-        // Dentro de vários cacos, ganha o de centro mais perto; fora de todos, o de borda mais perto.
-        const score = Math.max(0, distance - radius) * 10 + distance;
-        if (score < bestScore) {
-          bestScore = score;
-          best = pieces[k]!.letter;
-        }
-      }
-      return best;
-    },
+    pick,
     dragStart(i) {
       const letter = letters[i];
       if (!letter) return;
@@ -804,6 +805,7 @@ export const createLetters: CreateLetters = (ctx, font) => {
       letter.dragX = letter.x;
       letter.dragZ = letter.z;
       letter.dragLift = letter.lift;
+      letter.grab = point.set(letter.x, letter.lift, letter.z).distanceTo(camera.position);
     },
     dragTo(i, at) {
       const letter = letters[i];
@@ -817,16 +819,10 @@ export const createLetters: CreateLetters = (ctx, font) => {
         letter.offX = point.x - x;
         letter.offY = point.y - y;
       }
-      const eye = camera.position;
-      ray.set(x + letter.offX, y + letter.offY, 0.5).unproject(camera).sub(eye);
-      const near = nearZ();
-      const toSea = ray.y < -1e-5 ? -eye.y / ray.y : Infinity;
-      const z = clamp(ray.z < 0 ? eye.z + ray.z * Math.min(toSea, 1e6) : near, FAR_Z, near);
-      const t = ray.z < -1e-5 ? (z - eye.z) / ray.z : 0;
-      const reach = reachX(z, letter.scale);
-      letter.dragZ = z;
-      letter.dragX = clamp(eye.x + ray.x * t, -reach, reach);
-      letter.dragLift = clamp(eye.y + ray.y * t, 0, 40);
+      dragPoint(camera, x + letter.offX, y + letter.offY, letter.grab, MARGIN, point);
+      letter.dragX = point.x;
+      letter.dragZ = point.z;
+      letter.dragLift = Math.min(40, point.y);
     },
     dragEnd(i) {
       const letter = letters[i];
@@ -970,16 +966,14 @@ export const createLetters: CreateLetters = (ctx, font) => {
           data[at + 5] = turn.y;
           data[at + 6] = turn.z;
           data[at + 7] = turn.w;
-          data[at + 8] = glow;
+          data[at + 8] = Math.min(1, params.glow * (letter.glow + breath * letter.word) + 0.45 * letter.grip);
           data[at + 9] = letter.state === WHOLE && tremble === 0 ? 0 : Math.max(Math.sqrt(open), 1e-3);
           data[at + 10] = seam;
-          // Na palavra completa, as letras seguem acesas mesmo sem música.
-          data[at + 11] = Math.max(letter.glow, letter.word * (0.75 + breath * 2)) * params.glow;
+          data[at + 11] = letter.word * u;
           data[at + 12] = point.x;
           data[at + 13] = point.y;
           data[at + 14] = point.z;
           data[at + 15] = piece.radius * scale;
-          data[at + 16] = letter.word * u;
           middle += point.y * piece.share;
           light += piece.flash * piece.share;
           openness += open * piece.share;
@@ -989,7 +983,9 @@ export const createLetters: CreateLetters = (ctx, font) => {
         else if (letter.state === BREAKING && openness >= 1) letter.state = RUIN;
         matter.setGlow(i, x, middle, z, clamp(glow * (0.4 + 0.6 * openness) + light * 0.6, 0, 1));
       }
-      halo.material.uniforms.uShade!.value = params.wordShade;
+      uniforms.uWidth.value = params.lineWidth;
+      uniforms.uWordWidth.value = params.wordLineWidth;
+      uniforms.uWordFill.value = params.wordFill;
       shards.needsUpdate = true;
     },
     dispose: () => disposeTree(root),

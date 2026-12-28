@@ -1,4 +1,4 @@
-import { Color, PerspectiveCamera, Scene, Vector2, Vector3, type WebGLRenderer } from 'three';
+import { type BufferAttribute, Color, type Mesh, PerspectiveCamera, Scene, type ShaderMaterial, type Vector2, Vector3, type WebGLRenderer } from 'three';
 import { describe, expect, it } from 'vitest';
 import { BOUNDS, type Ctx, type Frame, type Levels, SKY_REACH } from '../../core/contract';
 import { createRandom } from '../../core/random';
@@ -15,6 +15,7 @@ function setup({ seed = 1, energy = 0.5, reducedMotion = false, width = WIDTH, h
   const renderer = {
     domElement: { getBoundingClientRect: () => ({ left: 0, top: 0, width, height }) },
     getDrawingBufferSize: (out: Vector2) => out.set(width, height),
+    getPixelRatio: () => 1,
   } as unknown as WebGLRenderer;
   const scene = new Scene();
   const ctx: Ctx = {
@@ -63,27 +64,61 @@ function range(matter: { heightAt(x: number, z: number): number }): number {
 }
 
 describe('forma do mar', () => {
-  it('heightAt desfaz o deslocamento horizontal das ondas', () => {
-    const point = new Vector3();
-    for (const energy of [0, 0.5, 1]) {
-      const sea = createSea(createRandom(3), energy);
-      sea.setScale(1.6);
-      sea.originZ = 82;
-      sea.advance(7, 1);
-      sea.tap(5, -5, 2);
-      sea.advance(0.8, 1);
+  it('dentro dos limites do mundo a malha é fina o bastante para a menor onda, com até 40 mil triângulos', () => {
+    const { scene } = setup();
+    const { geometry } = scene.getObjectByName('water') as Mesh;
+    expect(geometry.index!.count / 3).toBeLessThanOrEqual(40_000);
+    const position = geometry.getAttribute('position');
+    const xs = [...new Set(Array.from({ length: position.count }, (_, i) => position.getX(i)))].sort((a, b) => a - b);
+    const zs = [...new Set(Array.from({ length: position.count }, (_, i) => position.getZ(i)))].sort((a, b) => a - b);
+    for (const [list, lo, hi] of [[xs, BOUNDS.minX, BOUNDS.maxX], [zs, BOUNDS.minZ, BOUNDS.maxZ]] as const) {
+      list.slice(1).forEach((v, i) => {
+        if (v > lo && list[i]! < hi) expect(v - list[i]!).toBeLessThan(1.8);
+      });
+      // E vai além de onde as linhas se apagam ou a câmera alcança com elas acesas.
+      expect(list[0]!).toBeLessThan(lo - 120);
+      expect(list.at(-1)!).toBeGreaterThan(hi + 120);
+    }
+  });
+
+  it('entre os vértices, a malha erra até 0,3 no mar mais bravo, com anel, e não depende da câmera', { timeout: 60_000 }, () => {
+    for (let seed = 1; seed <= 8; seed++) {
+      const { matter, scene, camera, levels, run } = setup({ seed, energy: 1 });
+      const { geometry } = scene.getObjectByName('water') as Mesh;
+      const { version } = geometry.getAttribute('position') as BufferAttribute;
+      run(3);
+      matter.tap(new Vector3(-20, 0, 0), 1);
+      camera.position.set(-90, 60, -80);
+      run(0.35 + 0.15 * seed);
+      const position = geometry.getAttribute('position');
+      expect((position as BufferAttribute).version).toBe(version);
+      const index = geometry.index!.array;
+      const heights = Array.from({ length: position.count }, (_, i) => matter.heightAt(position.getX(i), position.getZ(i)));
       let worst = 0;
-      let push = 0;
-      for (let x = BOUNDS.minX; x <= BOUNDS.maxX; x += 3.7) {
-        for (let z = BOUNDS.minZ; z <= BOUNDS.maxZ; z += 3.3) {
-          sea.displace(x, z, point);
-          push = Math.max(push, Math.hypot(point.x - x, point.z - z));
-          worst = Math.max(worst, Math.abs(sea.heightAt(point.x, point.z) - point.y));
+      for (let t = 0; t < index.length; t += 3) {
+        // O pior ponto de um triângulo pequeno sobre uma onda fica no meio de um lado.
+        for (let k = 0; k < 3; k++) {
+          const [i, j] = [index[t + k]!, index[t + ((k + 1) % 3)]!];
+          const x = (position.getX(i) + position.getX(j)) / 2;
+          const z = (position.getZ(i) + position.getZ(j)) / 2;
+          if (Math.abs(x) > BOUNDS.maxX || z < BOUNDS.minZ || z > BOUNDS.maxZ) continue;
+          worst = Math.max(worst, Math.abs(matter.heightAt(x, z) - (heights[i]! + heights[j]!) / 2));
         }
       }
-      expect(worst).toBeLessThan(0.05);
-      if (energy === 1) expect(push).toBeGreaterThan(2);
+      expect(worst).toBeGreaterThan(0.01);
+      expect(worst).toBeLessThan(0.3);
     }
+  });
+
+  it('fora dos limites as ondas se acalmam até o mar ficar liso', () => {
+    const sea = createSea(createRandom(3), 0.5);
+    const swing = (z: number) => {
+      let top = 0;
+      for (let x = -80; x < 80; x += 3) top = Math.max(top, Math.abs(sea.heightAt(x, z)));
+      return top;
+    };
+    expect(swing(20)).toBeGreaterThan(swing(110) * 2);
+    expect(swing(300)).toBeLessThan(1e-6);
   });
 
   it('mesma semente dá o mesmo mar, e outra semente dá outro', () => {
@@ -112,37 +147,21 @@ describe('forma do mar', () => {
 });
 
 describe('música', () => {
-  it('o grave aumenta as ondas, sem tranco', () => {
+  it('o som não mexe no mar: nem o grave nem a batida', () => {
     const quiet = setup();
     const loud = setup();
-    quiet.run(3);
-    loud.run(3);
     loud.levels.playing = true;
     loud.levels.bass = 1;
-    // A pancada chega inteira de um quadro para o outro. A altura não pode acompanhar o degrau.
-    let last = loud.matter.heightAt(0, 0);
-    let jump = 0;
-    let usual = 0;
-    let before = quiet.matter.heightAt(0, 0);
-    for (let i = 0; i < 240; i++) {
+    loud.levels.beat = 1;
+    for (let i = 0; i < 120; i++) {
       quiet.run(1 / 60);
       loud.run(1 / 60);
-      jump = Math.max(jump, Math.abs(loud.matter.heightAt(0, 0) - last));
-      usual = Math.max(usual, Math.abs(quiet.matter.heightAt(0, 0) - before));
-      last = loud.matter.heightAt(0, 0);
-      before = quiet.matter.heightAt(0, 0);
+      loud.levels.beat = i % 30 === 0 ? 1 : 0;
+      expect(loud.matter.heightAt(10, 0)).toBe(quiet.matter.heightAt(10, 0));
     }
-    expect(jump).toBeLessThan(usual * 2);
-    expect(range(loud.matter)).toBeGreaterThan(range(quiet.matter) * 1.4);
-  });
-
-  it('com movimento reduzido, o grave não mexe no mar', () => {
-    const quiet = setup({ reducedMotion: true });
-    const loud = setup({ reducedMotion: true });
-    loud.levels.bass = 1;
-    quiet.run(2);
-    loud.run(2);
-    expect(loud.matter.heightAt(10, 0)).toBe(quiet.matter.heightAt(10, 0));
+    // Nem as linhas: tudo que o desenho recebe é igual com e sem som.
+    const drawn = (scene: Scene) => JSON.stringify(((scene.getObjectByName('water') as Mesh).material as ShaderMaterial).uniforms);
+    expect(drawn(loud.scene)).toBe(drawn(quiet.scene));
   });
 });
 
@@ -214,6 +233,40 @@ describe('raycast', () => {
     }
   });
 
+  it('vale de qualquer ângulo: de trás, de lado, a pino e rente à água', () => {
+    const { matter, camera, run } = setup({ energy: 1 });
+    run(2);
+    const eyes = [[0, 24, -160], [150, 30, -20], [-140, 12, 10], [3, 130, -28], [40, 9, 45], [12, 8, -12]] as const;
+    let compared = 0;
+    for (const [x, y, z] of eyes) {
+      camera.position.set(x, y, z);
+      camera.lookAt(0, 0, -30);
+      camera.updateMatrixWorld();
+      for (let px = 60; px < WIDTH; px += 190) {
+        for (let py = 60; py < HEIGHT; py += 110) {
+          matter.raycast(px, py, out);
+          const reach = out.distanceTo(camera.position);
+          const ray = out.clone().sub(camera.position).normalize();
+          const seen = out.clone().project(camera);
+          expect(((seen.x + 1) / 2) * WIDTH).toBeCloseTo(px, 0);
+          expect(((1 - seen.y) / 2) * HEIGHT).toBeCloseTo(py, 0);
+          const onSea = Math.abs(out.y - matter.heightAt(out.x, out.z)) < 1e-3;
+          if (!onSea) {
+            expect(reach).toBeCloseTo(SKY_REACH, 3);
+            continue;
+          }
+          // Nada de mar entre o olho e o ponto: é a primeira onda, não a de trás.
+          compared++;
+          for (let d = 0; d < reach - 1.5; d += 1) {
+            const on = ray.clone().multiplyScalar(d).add(camera.position);
+            expect(on.y).toBeGreaterThan(matter.heightAt(on.x, on.z) - 0.15);
+          }
+        }
+      }
+    }
+    expect(compared).toBeGreaterThan(100);
+  });
+
   it('acima do horizonte ou longe demais, para a 110 unidades', () => {
     const { matter, camera } = setup();
     for (const y of [0, 100, 195]) {
@@ -226,6 +279,21 @@ describe('raycast', () => {
       expect(out.toArray().every(Number.isFinite)).toBe(true);
       expect(out.distanceTo(camera.position)).toBeLessThan(200);
     }
+  });
+});
+
+describe('linhas', () => {
+  const uniforms = (scene: Scene) => ((scene.getObjectByName('water') as Mesh).material as ShaderMaterial).uniforms;
+
+  it('os perfis se viram para ficar atravessados a quem olha', () => {
+    const { camera, scene, run } = setup();
+    run(1);
+    expect(uniforms(scene).uTurn!.value).toBeLessThan(0.01);
+    camera.position.set(120, 30, -10);
+    camera.lookAt(0, 0, -8);
+    camera.updateMatrixWorld();
+    run(1.5);
+    expect(uniforms(scene).uTurn!.value).toBeGreaterThan(0.99);
   });
 });
 

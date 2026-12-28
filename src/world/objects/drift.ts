@@ -1,17 +1,16 @@
 // Três objetos inteiros num mar de coisas quebradas (#555). No futuro, serão os projetos do autor.
 // No mar, boiam. Soltos no ar, obedecem à lei do mundo: caem para cima, viram de ponta-cabeça
-// e boiam no céu, como se ele fosse a água. Continuam à vista e podem ser trazidos de volta.
+// e boiam no céu, como se ele fosse a água. Ficam ali, e podem ser trazidos de volta.
 import {
-  BufferAttribute,
-  BufferGeometry,
-  Color,
+  BoxGeometry,
+  type BufferGeometry,
   Euler,
   Group,
+  InstancedBufferAttribute,
+  InstancedBufferGeometry,
   LatheGeometry,
-  Matrix3,
-  Matrix4,
   Mesh,
-  PlaneGeometry,
+  OctahedronGeometry,
   Quaternion,
   ShaderMaterial,
   SphereGeometry,
@@ -22,18 +21,18 @@ import {
 } from 'three';
 import { BOUNDS, type CreateObjects, type Levels } from '../../core/contract';
 import { disposeTree } from '../../core/dispose';
+import { CLEAR, keepWidth, LINE_FRAGMENT, LINE_VERTEX, lineQuad, lineUniforms, RAMP } from '../lines';
+import { dragPoint, isFramed } from '../view';
 
 const COUNT = 3;
 /** Quantos já nascem no céu: a lei aparece antes de qualquer toque. */
 const BORN_ALOFT = 1;
 /** Folga do dedo, em pixels. */
 const FINGER = 26;
-/** Daqui para trás, arrastar para cima levanta o objeto em vez de afastá-lo mais. */
-const FAR_Z = -58;
 const NEAR_Z = BOUNDS.maxZ - 2;
 /** Textos do shell nos cantos (margem de 1.5rem) e o player embaixo, no centro. Em pixels. */
 const SHELL = { side: 46, player: { width: 280, height: 136 } } as const;
-const EDGE = 12;
+const BORDER = 12;
 
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
 const smooth = (n: number): number => {
@@ -44,330 +43,279 @@ const smooth = (n: number): number => {
 // ---------------------------------------------------------------------------
 // Formas
 
-/** Sólido convexo com as quinas lapidadas: faces planas, e a luz corre só pela aresta. */
-export function cutSolid(points: readonly Vector3[], faces: readonly (readonly number[])[], bevel: number): BufferGeometry {
-  const position: number[] = [];
-  const normal: number[] = [];
-  const normals = faces.map((face) => {
-    const [a, b, c] = [points[face[0]!]!, points[face[1]!]!, points[face[2]!]!];
-    return b.clone().sub(a).cross(c.clone().sub(a)).normalize();
-  });
-  const inner = faces.map((face) => {
-    const middle = face.reduce((sum, i) => sum.add(points[i]!), new Vector3()).divideScalar(face.length);
-    return new Map(face.map((i) => [i, points[i]!.clone().lerp(middle, bevel)]));
-  });
-  const fan = (loop: readonly (readonly [number, number])[]) => {
-    for (let i = 1; i < loop.length - 1; i++) {
-      for (const [face, corner] of [loop[0]!, loop[i]!, loop[i + 1]!]) {
-        position.push(...inner[face]!.get(corner)!.toArray());
-        normal.push(...normals[face]!.toArray());
-      }
-    }
-  };
-  faces.forEach((face, f) => {
-    fan(face.map((i) => [f, i] as const));
-    face.forEach((a, k) => {
-      const b = face[(k + 1) % face.length]!;
-      const g = faces.findIndex((other) => other.some((i, n) => i === b && other[(n + 1) % other.length] === a));
-      if (g > f) fan([[f, a], [g, a], [g, b], [f, b]]);
-    });
-  });
-  points.forEach((point, corner) => {
-    const axis = point.clone().normalize();
-    const side = new Vector3(axis.y, axis.z, axis.x).cross(axis).normalize();
-    const up = axis.clone().cross(side);
-    const angle = (f: number) => Math.atan2(normals[f]!.dot(up), normals[f]!.dot(side));
-    const around = faces.flatMap((face, f) => (face.includes(corner) ? [f] : []));
-    fan(around.sort((a, b) => angle(a) - angle(b)).map((f) => [f, corner] as const));
-  });
-  const geometry = new BufferGeometry();
-  geometry.setAttribute('position', new BufferAttribute(new Float32Array(position), 3));
-  geometry.setAttribute('normal', new BufferAttribute(new Float32Array(normal), 3));
-  return geometry;
+type Point = readonly [number, number, number];
+
+/** O que cada linha é, para o shader. */
+const EDGE = 0;
+/** Construção: diz que a forma é curva, sem competir com o contorno. */
+const GUIDE = 1;
+/** A volta que acende com a música: a única marca, e o sinal de que está fechado e inteiro. */
+const SEAM = 2;
+/** Onde uma face curva vira de costas para quem olha. */
+const TURN = 3;
+/** Contorno da esfera, que é um círculo sempre de frente. As pontas são ângulos. */
+const LIMB = 4;
+
+/** As linhas de uma forma, na escala 1. */
+class Drawing {
+  readonly from: number[] = [];
+  readonly to: number[] = [];
+  readonly kind: number[] = [];
+  readonly sides: number[] = [];
+
+  line(kind: number, a: Point, b: Point, sideA: Point = [0, 0, 0], sideB: Point = [0, 0, 0]): this {
+    this.from.push(...a);
+    this.to.push(...b);
+    this.kind.push(kind);
+    this.sides.push(...sideA, ...sideB);
+    return this;
+  }
+  loop(kind: number, points: readonly Point[]): this {
+    points.forEach((a, k) => this.line(kind, a, points[(k + 1) % points.length]!));
+    return this;
+  }
+  /** Volta em torno do eixo y. */
+  round(kind: number, radius: number, y: number): this {
+    return this.loop(kind, around(radius, y));
+  }
+  build(): InstancedBufferGeometry {
+    const quad = lineQuad();
+    const geometry = new InstancedBufferGeometry();
+    geometry.index = quad.index;
+    geometry.setAttribute('position', quad.getAttribute('position'));
+    geometry.setAttribute('aFrom', new InstancedBufferAttribute(new Float32Array(this.from), 3));
+    geometry.setAttribute('aTo', new InstancedBufferAttribute(new Float32Array(this.to), 3));
+    geometry.setAttribute('aKind', new InstancedBufferAttribute(new Float32Array(this.kind), 1));
+    const sides = new Float32Array(this.sides);
+    const [a, b] = [new Float32Array(sides.length / 2), new Float32Array(sides.length / 2)];
+    for (let i = 0; i < sides.length; i++) (i % 6 < 3 ? a : b)[Math.floor(i / 6) * 3 + (i % 3)] = sides[i]!;
+    geometry.setAttribute('aSideA', new InstancedBufferAttribute(a, 3));
+    geometry.setAttribute('aSideB', new InstancedBufferAttribute(b, 3));
+    geometry.instanceCount = this.kind.length;
+    return geometry;
+  }
 }
 
-/** Contorno com os cantos arredondados, para girar no torno. */
-function rounded(corners: readonly (readonly [number, number, number])[], closed: boolean): Vector2[] {
-  const out: Vector2[] = [];
-  corners.forEach(([x, y, radius], i) => {
-    const at = new Vector2(x, y);
-    if (radius === 0) return void out.push(at);
-    const before = corners[(i + corners.length - 1) % corners.length]!;
-    const after = corners[(i + 1) % corners.length]!;
-    const a = at.clone().add(new Vector2(before[0] - x, before[1] - y).setLength(radius));
-    const b = at.clone().add(new Vector2(after[0] - x, after[1] - y).setLength(radius));
-    for (let k = 0; k <= 8; k++) {
-      const t = k / 8;
-      out.push(a.clone().lerp(at, t).lerp(at.clone().lerp(b, t), t));
-    }
+/** Lados de tudo que é redondo. As linhas e a malha usam os mesmos pontos. */
+const ROUND = 72;
+const TAU = Math.PI * 2;
+const around = (radius: number, y: number): Point[] =>
+  Array.from({ length: ROUND }, (_, k) => {
+    const angle = (k / ROUND) * TAU;
+    return [radius * Math.sin(angle), y, radius * Math.cos(angle)] as const;
   });
-  if (closed) out.push(out[0]!.clone());
-  return out;
-}
+
+/** Possíveis contornos de uma lateral redonda, de `a` (raio, altura) a `b`: a cada quadro, só os da vez aparecem. */
+const flanks = (drawing: Drawing, a: readonly [number, number], b: readonly [number, number]): Drawing => {
+  const [low, high] = [around(a[0], a[1]), around(b[0], b[1])];
+  const [out, rise] = [b[1] - a[1], a[0] - b[0]];
+  const side = (k: number): Point => {
+    const angle = ((k + 0.5) / ROUND) * TAU;
+    return [out * Math.sin(angle), rise, out * Math.cos(angle)];
+  };
+  low.forEach((point, k) => drawing.line(TURN, point, high[k]!, side(k - 1), side(k)));
+  return drawing;
+};
 
 interface Shape {
-  build(): BufferGeometry;
-  /** Altura do filete embutido, no eixo da forma. */
-  seam: number;
+  body(): BufferGeometry;
+  lines(): Drawing;
   /** Quanto o centro fica acima da água, em raios. */
   float: number;
-  /** Faces planas, em pares opostos: `|n · p| = 1`. Vazio nas formas curvas. */
-  planes: readonly (readonly [number, number, number])[];
   /** Inclinação de repouso. */
   lean: readonly [number, number];
 }
 
 const CUBE = 0.7;
 const GEM = [0.86, 1.2] as const;
+const BALL = 0.88;
+const RING = { in: 0.7, out: 1, half: 0.15 } as const;
+const CONE = { base: 0.84, low: -0.72, top: 1.12, seam: -0.34 } as const;
+/** Altura da volta acesa nas formas inteiriças. */
+const SEAM_Y = 0.3;
+
+const square = (half: number, y: number): Point[] => [[-half, y, half], [half, y, half], [half, y, -half], [-half, y, -half]];
+const diamond = (reach: number, y: number): Point[] => [[0, y, reach], [reach, y, 0], [0, y, -reach], [-reach, y, 0]];
+
 const SHAPES = {
   cube: {
-    build: () => {
-      const s = [-CUBE, CUBE];
-      const points = s.flatMap((x) => s.flatMap((y) => s.map((z) => new Vector3(x, y, z))));
-      return cutSolid(points, [[4, 6, 7, 5], [0, 1, 3, 2], [2, 3, 7, 6], [0, 4, 5, 1], [1, 5, 7, 3], [0, 2, 6, 4]], 0.09);
+    body: () => new BoxGeometry(CUBE * 2, CUBE * 2, CUBE * 2),
+    lines: () => {
+      const drawing = new Drawing().loop(EDGE, square(CUBE, -CUBE)).loop(EDGE, square(CUBE, CUBE)).loop(SEAM, square(CUBE, SEAM_Y));
+      square(CUBE, -CUBE).forEach(([x, y, z]) => drawing.line(EDGE, [x, y, z], [x, CUBE, z]));
+      return drawing;
     },
-    seam: 0.3,
     float: 0.3,
-    planes: [[1 / CUBE, 0, 0], [0, 1 / CUBE, 0], [0, 0, 1 / CUBE]],
     lean: [0.16, -0.2],
   },
-  sphere: { build: () => new SphereGeometry(0.88, 56, 36), seam: 0.3, float: 0.35, planes: [], lean: [0.2, 0.28] },
-  ring: {
-    build: () => {
-      // Começa no meio do lado de dentro, para a emenda da normal cair num trecho reto.
-      const [lo, hi, half] = [0.7, 1, 0.15];
-      const profile = rounded([[lo, 0, 0], [lo, -half, 0.08], [hi, -half, 0.08], [hi, half, 0.08], [lo, half, 0.08]], true);
-      return new LatheGeometry(profile, 72);
+  sphere: {
+    // Um fio menor que as linhas, porque as facetas da malha cortam caminho por dentro delas.
+    body: () => new SphereGeometry(BALL * 0.998, 48, 32),
+    lines: () => {
+      const drawing = new Drawing().round(SEAM, Math.sqrt(BALL ** 2 - SEAM_Y ** 2), SEAM_Y);
+      for (const tilt of [0, 1, 2, 3]) {
+        const [sin, cos] = [Math.sin((tilt * Math.PI) / 4), Math.cos((tilt * Math.PI) / 4)];
+        drawing.loop(GUIDE, around(BALL, 0).map(([x, , z]): Point => [x * cos, z, x * sin]));
+      }
+      drawing.round(GUIDE, BALL, 0);
+      for (let k = 0; k < ROUND; k++) drawing.line(LIMB, [(k / ROUND) * TAU, 0, 0], [((k + 1) / ROUND) * TAU, 0, 0]);
+      return drawing;
     },
-    seam: 0,
+    float: 0.35,
+    lean: [0.2, 0.28],
+  },
+  ring: {
+    body: () => {
+      const { in: lo, out: hi, half } = RING;
+      return new LatheGeometry([[lo, -half], [hi, -half], [hi, half], [lo, half], [lo, -half]].map(([x, y]) => new Vector2(x, y)), ROUND);
+    },
+    lines: () => {
+      const { in: lo, out: hi, half } = RING;
+      const drawing = new Drawing().round(SEAM, hi, 0);
+      for (const radius of [lo, hi]) for (const y of [-half, half]) drawing.round(EDGE, radius, y);
+      flanks(drawing, [hi, -half], [hi, half]);
+      flanks(drawing, [lo, half], [lo, -half]);
+      const rims = [around(lo, -half), around(hi, -half), around(hi, half), around(lo, half)];
+      for (let k = 0; k < ROUND; k += ROUND / 8) drawing.loop(GUIDE, rims.map((rim) => rim[k]!));
+      return drawing;
+    },
     float: 0.5,
-    planes: [],
     lean: [0.05, 0.16],
   },
   cone: {
-    build: () => new LatheGeometry(rounded([[0, -0.72, 0], [0.84, -0.72, 0.1], [0, 1.12, 0.16], [0, 1.02, 0]], false), 64),
-    seam: -0.34,
+    body: () => new LatheGeometry([[0, CONE.low], [CONE.base, CONE.low], [0, CONE.top]].map(([x, y]) => new Vector2(x, y)), ROUND),
+    lines: () => {
+      const { base, low, top, seam } = CONE;
+      const drawing = new Drawing().round(EDGE, base, low).round(SEAM, (base * (top - seam)) / (top - low), seam);
+      const rim = around(base, low);
+      for (let k = 0; k < ROUND; k += ROUND / 6) drawing.line(GUIDE, rim[k]!, [0, top, 0]);
+      return flanks(drawing, [base, low], [0, top]);
+    },
     float: 0.45,
-    planes: [],
     lean: [0.1, -0.14],
   },
   octahedron: {
-    build: () => {
+    body: () => new OctahedronGeometry(1).scale(GEM[0], GEM[1], GEM[0]),
+    lines: () => {
       const [w, h] = GEM;
-      const points = [[w, 0, 0], [-w, 0, 0], [0, h, 0], [0, -h, 0], [0, 0, w], [0, 0, -w]].map((p) => new Vector3(...p));
-      return cutSolid(points, [[2, 4, 0], [2, 0, 5], [2, 5, 1], [2, 1, 4], [3, 0, 4], [3, 5, 0], [3, 1, 5], [3, 4, 1]], 0.09);
+      const drawing = new Drawing().loop(EDGE, diamond(w, 0)).loop(SEAM, diamond(w * (1 - SEAM_Y / h), SEAM_Y));
+      for (const corner of diamond(w, 0)) drawing.line(EDGE, corner, [0, h, 0]).line(EDGE, corner, [0, -h, 0]);
+      return drawing;
     },
-    seam: 0.3,
     float: 0.45,
-    planes: [[1, 1, 1], [1, 1, -1], [1, -1, 1], [1, -1, -1]].map(([x, y, z]) => [x! / GEM[0], y! / GEM[1], z! / GEM[0]] as const),
     lean: [0.12, 0.1],
   },
 } as const satisfies Record<string, Shape>;
 export type ShapeName = keyof typeof SHAPES;
 export const SHAPE_NAMES = Object.keys(SHAPES) as ShapeName[];
 
-function shapeGeometry(name: ShapeName): BufferGeometry {
-  const geometry: BufferGeometry = SHAPES[name].build();
-  const position = geometry.getAttribute('position');
-  const seam = new Float32Array(position.count);
-  for (let i = 0; i < seam.length; i++) seam[i] = position.getY(i) - SHAPES[name].seam;
-  geometry.setAttribute('seam', new BufferAttribute(seam, 1));
-  // O anel fica de pé, para se ver o céu através dele.
-  if (name === 'ring') geometry.rotateX(Math.PI / 2);
-  return geometry;
+interface Built {
+  body: BufferGeometry;
+  lines: InstancedBufferGeometry;
 }
+/** Uma forma é igual em todos os mundos. O `dispose` de um só esvazia a placa de vídeo, e o próximo a enche de novo. */
+const built = new Map<ShapeName, Built>();
+const shapeOf = (name: ShapeName): Built => {
+  const known = built.get(name) ?? build(name);
+  built.set(name, known);
+  return known;
+};
 
-const planesOf = (name: ShapeName): Vector3[] => {
-  const { planes }: Shape = SHAPES[name];
-  return Array.from({ length: 4 }, (_, i) => new Vector3(...(planes[i] ?? [0, 0, 0])));
+/** O anel fica de pé, para se ver o mundo através dele. */
+const build = (name: ShapeName): Built => {
+  const shape: Shape = SHAPES[name];
+  const drawing = shape.lines();
+  const body = shape.body();
+  body.deleteAttribute('normal');
+  body.deleteAttribute('uv');
+  if (name === 'ring') {
+    body.rotateX(Math.PI / 2);
+    for (const list of [drawing.from, drawing.to, drawing.sides]) {
+      for (let i = 0; i < list.length; i += 3) [list[i + 1], list[i + 2]] = [-list[i + 2]!, list[i + 1]!];
+    }
+  }
+  return { body, lines: drawing.build() };
 };
 
 // ---------------------------------------------------------------------------
 // Material
 
-const CLEAR = /* glsl */ `
-  float clearAir() {
-    #ifdef USE_FOG
-      return 1.0 - smoothstep(fogNear, fogFar, vFogDepth);
-    #else
-      return 1.0;
-    #endif
-  }
-`;
-
 const BODY_VERTEX = /* glsl */ `
-  #include <fog_pars_vertex>
-  attribute float seam;
-  uniform float uSea;
-  varying vec3 vWorld;
-  varying vec3 vNormal;
-  varying float vSeam;
-  varying float vHeight;
-  varying vec3 vLocal;
+  #include <fog_pars_fragment>
+  ${CLEAR}
+  uniform vec3 uGround;
+  uniform vec3 uStructure;
+  varying vec3 vFill;
   void main() {
-    vSeam = seam;
-    vLocal = position;
-    vNormal = mat3(modelMatrix) * normal;
-    vec4 world = modelMatrix * vec4(position, 1.0);
-    vWorld = world.xyz;
-    vHeight = (world.y - uSea) / length(modelMatrix[1].xyz);
-    vec4 mvPosition = viewMatrix * world;
-    gl_Position = projectionMatrix * mvPosition;
-    #include <fog_vertex>
+    vec4 seen = modelViewMatrix * vec4(position, 1.0);
+    vFill = mix(uGround, uStructure, 0.16 * clearAt(-seen.z));
+    gl_Position = projectionMatrix * seen;
   }
 `;
 
 const BODY_FRAGMENT = /* glsl */ `
-  #include <common>
-  #include <fog_pars_fragment>
-  uniform vec3 uHorizon;
-  uniform vec3 uMoon;
-  uniform vec3 uDeep;
-  uniform vec3 uLetter;
-  uniform vec3 uAccent;
-  uniform vec3 uBright;
-  uniform float uSeam;
-  uniform mat3 uTurn;
-  uniform vec3 uPlanes[4];
-  uniform float uTouch;
-  varying vec3 vWorld;
-  varying vec3 vNormal;
-  varying float vSeam;
-  varying float vHeight;
-  varying vec3 vLocal;
-  ${CLEAR}
-
-  // Toda luz vira uma cor da mesma escada de azuis. Misturar com branco daria cinza.
-  vec3 tone(float light) {
-    vec3 c = mix(uDeep, uLetter * 0.55, smoothstep(0.0, 0.3, light));
-    c = mix(c, uAccent, smoothstep(0.22, 0.62, light));
-    return mix(c, uBright, smoothstep(0.55, 1.0, light));
-  }
-
-  // O mundo em volta, como a pedra o vê: céu, linha do horizonte, mar, lua e o rastro dela na água.
-  float around(vec3 dir) {
-    float sky = mix(0.5, 0.1, smoothstep(0.0, 0.55, dir.y));
-    float sea = mix(0.3, 0.02, smoothstep(0.0, 0.4, -dir.y));
-    float light = mix(sea, sky, smoothstep(-0.015, 0.015, dir.y));
-    vec2 side = normalize(uMoon.xz);
-    float path = max(dot(normalize(dir.xz + 1e-4), side), 0.0);
-    light += 0.75 * pow(path, 60.0) * smoothstep(0.02, -0.05, dir.y) * smoothstep(-0.75, -0.1, dir.y);
-    float moon = max(dot(dir, uMoon), 0.0);
-    return light + 1.4 * smoothstep(0.98, 0.993, moon) + 0.5 * pow(moon, 24.0);
-  }
-
-  // Segue a luz por dentro da pedra até ela sair. É o que faz as faces de trás aparecerem através das da frente.
-  vec3 through(vec3 inner, vec3 n) {
-    if (uPlanes[0] == vec3(0.0)) {
-      vec3 far = normalize(n - 2.0 * dot(n, inner) * inner);
-      vec3 leaving = refract(inner, -far, 1.42);
-      return dot(leaving, leaving) < 0.01 ? reflect(inner, -far) : leaving;
-    }
-    vec3 at = vLocal;
-    vec3 dir = inner * uTurn;
-    for (int bounce = 0; bounce < 3; bounce++) {
-      float reach = 1e3;
-      vec3 face = vec3(0.0, 1.0, 0.0);
-      for (int i = 0; i < 4; i++) {
-        float speed = dot(uPlanes[i], dir);
-        if (abs(speed) < 1e-4) continue;
-        float t = (1.0 - sign(speed) * dot(uPlanes[i], at)) / abs(speed);
-        if (t > 0.0 && t < reach) {
-          reach = t;
-          face = uPlanes[i] * sign(speed);
-        }
-      }
-      face = normalize(face);
-      vec3 leaving = refract(dir, -face, 1.42);
-      if (dot(leaving, leaving) > 0.01) return uTurn * leaving;
-      at += dir * reach;
-      dir = reflect(dir, face);
-    }
-    return uTurn * dir;
-  }
-
+  varying vec3 vFill;
   void main() {
-    vec3 n = normalize(vNormal);
-    vec3 eye = normalize(cameraPosition - vWorld);
-    float facing = max(dot(n, eye), 0.0);
-    float thin = 1.0 - facing;
-
-    // Vidro: a luz entra, atravessa e sai do outro lado, e o mundo aparece de cabeça para baixo lá dentro.
-    vec3 inner = refract(-eye, n, 1.0 / 1.42);
-    float glass = around(through(inner, n));
-
-    // Leite: a pedra guarda a luz da lua por dentro, e por isso é clara mesmo contra o mar escuro.
-    float front = max(dot(n, normalize(vec3(uMoon.x * -0.9, 0.62, 0.75))) * 0.6 + 0.4, 0.0);
-    float moon = max(dot(n, normalize(uMoon + vec3(0.0, 0.35, 0.0))), 0.0);
-    float milk = 0.45 + 0.4 * front * front + 0.3 * moon;
-    float light = mix(milk, glass, 0.55 * facing + 0.08);
-    // A lua focada na barriga da pedra, do lado oposto ao dela.
-    float focus = max(dot(normalize(inner), normalize(vec3(uMoon.x, -0.3, uMoon.z))), 0.0);
-    light += (0.16 * pow(focus, 6.0) + 0.3 * pow(focus, 40.0)) * facing;
-    light += 0.35 * thin * thin * thin;
-
-    // Verniz: reflexo nítido por cima, mais forte de raspão.
-    float shine = min(0.05 + 0.95 * pow(thin, 4.0), 0.85);
-    light = mix(light, around(reflect(-eye, n)) + 0.15, shine);
-    vec3 halfway = normalize(eye + normalize(vec3(uMoon.x * -0.9, 0.9, 0.75)));
-    light += 0.9 * pow(max(dot(n, halfway), 0.0), 260.0);
-    // Molhada perto da água.
-    light *= mix(0.85, 1.0, smoothstep(0.0, 0.3, vHeight));
-
-    // Filete embutido: a única marca, e o sinal de que está fechado e inteiro.
-    float px = fwidth(vSeam);
-    float line = 1.0 - smoothstep(0.024, 0.024 + max(px, 0.012), abs(vSeam));
-    float groove = 1.0 - smoothstep(0.045, 0.06 + px, abs(vSeam));
-    light *= 1.0 - 0.6 * groove;
-    vec3 color = tone(light + uTouch * (0.3 + 0.4 * thin));
-    color = mix(color, tone(0.3 + 0.7 * uSeam), line);
-
-    color = mix(uHorizon, color, clearAir());
-    gl_FragColor = vec4(color, 1.0);
+    gl_FragColor = vec4(vFill, 1.0);
     #include <colorspace_fragment>
   }
 `;
 
-const REFLECTION_VERTEX = /* glsl */ `
-  #include <fog_pars_vertex>
-  uniform float uRadius;
-  varying vec2 vUv;
+const LINES_VERTEX = /* glsl */ `
+  #include <fog_pars_fragment>
+  ${CLEAR}
+  ${LINE_VERTEX}
+  uniform float uWidth;
+  uniform float uSeam;
+  uniform float uTouch;
+  attribute vec3 aFrom;
+  attribute vec3 aTo;
+  attribute float aKind;
+  attribute vec3 aSideA;
+  attribute vec3 aSideB;
+  varying float vTone;
+  varying float vAlpha;
+
   void main() {
-    vUv = vec2(position.x * 2.0, 0.5 - position.y);
-    // Pendurado na linha da água, de frente para a câmera.
-    vec4 mvPosition = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-    mvPosition.xy += vec2(vUv.x * uRadius * 1.25, (0.12 - vUv.y * 2.6) * uRadius);
-    // Deitado sobre o mar sem sair do lugar na tela, e puxado para a câmera o bastante para as ondas não o cortarem.
-    vec3 ray = transpose(mat3(viewMatrix)) * mvPosition.xyz;
-    float down = min(ray.y, -0.01);
-    float t = (modelMatrix[3].y - cameraPosition.y) / down;
-    mvPosition.xyz *= min(t, 1.2) * (1.0 - 8.0 / max(-mvPosition.z, 20.0));
-    gl_Position = projectionMatrix * mvPosition;
-    #include <fog_vertex>
+    int kind = int(aKind + 0.5);
+    vec3 a = aFrom;
+    vec3 b = aTo;
+    // Quem olha, no espaço da forma.
+    mat3 turned = mat3(modelMatrix);
+    vec3 eye = transpose(turned) * (cameraPosition - modelMatrix[3].xyz) / dot(turned[0], turned[0]);
+    if (kind == ${TURN}) {
+      if (dot(aSideA, eye - a) * dot(aSideB, eye - a) >= 0.0) {
+        gl_Position = NOWHERE;
+        return;
+      }
+    } else if (kind == ${LIMB}) {
+      float away = length(eye);
+      vec3 look = eye / away;
+      vec3 side = normalize(cross(look, abs(look.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+      vec3 up = cross(side, look);
+      const float R = ${BALL.toFixed(3)};
+      float radius = R * sqrt(max(0.0, 1.0 - R * R / (away * away)));
+      vec3 middle = look * R * R / away;
+      a = middle + (side * cos(aFrom.x) + up * sin(aFrom.x)) * radius;
+      b = middle + (side * cos(aTo.x) + up * sin(aTo.x)) * radius;
+    }
+    vec3 p = (modelViewMatrix * vec4(a, 1.0)).xyz;
+    vec3 q = (modelViewMatrix * vec4(b, 1.0)).xyz;
+    vTone = kind == ${GUIDE} ? 0.12 : kind == ${SEAM} ? uSeam : 0.66;
+    vTone = min(1.0, vTone + uTouch * (kind == ${GUIDE} ? 0.35 : 0.5));
+    vAlpha = clearAt(-p.z);
+    float width = uWidth * (kind == ${GUIDE} ? 0.7 : 1.0);
+    gl_Position = vAlpha > 0.004 ? lineAt(p, q, position.x, position.y, width, vec2(kind == ${EDGE} ? 1.0 : 0.0)) : NOWHERE;
   }
 `;
 
-const REFLECTION_FRAGMENT = /* glsl */ `
-  #include <common>
-  #include <fog_pars_fragment>
-  uniform vec3 uLetter;
-  uniform vec3 uAccent;
-  uniform float uLift;
-  uniform float uTime;
-  uniform float uSeed;
-  varying vec2 vUv;
-  ${CLEAR}
+const LINES_FRAGMENT = /* glsl */ `
+  ${RAMP}
+  ${LINE_FRAGMENT}
+  varying float vTone;
+  varying float vAlpha;
   void main() {
-    // Faixas deitadas que se alargam para perto da câmera, como o reflexo das letras.
-    float v = vUv.y;
-    float wave = sin(v * 26.0 - uTime * 1.7 + uSeed) + 0.7 * sin(v * 43.0 + uTime * 2.3 + vUv.x * 3.0 + uSeed * 2.0);
-    float shift = 0.2 * v * sin(v * 17.0 - uTime * 1.3 + uSeed);
-    float width = 0.85 - 0.35 * v;
-    float across = 1.0 - smoothstep(width * 0.2, width, abs(vUv.x + shift));
-    float bars = mix(1.0, smoothstep(-0.3, 1.1, wave), smoothstep(0.0, 0.25, v));
-    float fall = smoothstep(0.0, 0.06, v) * pow(1.0 - v, 1.4);
-    float light = across * bars * fall * uLift * clearAir();
-    gl_FragColor = vec4(mix(uLetter, uAccent, light * (1.0 - v)), light);
+    gl_FragColor = vec4(ramp(vTone), lineCover() * vAlpha);
     #include <colorspace_fragment>
   }
 `;
@@ -377,17 +325,20 @@ const REFLECTION_FRAGMENT = /* glsl */ `
 interface Thing {
   name: ShapeName;
   body: Mesh<BufferGeometry, ShaderMaterial>;
-  reflection: Mesh<BufferGeometry, ShaderMaterial>;
+  lines: Mesh<BufferGeometry, ShaderMaterial>;
   shape: Shape;
   radius: number;
   toRadius: number;
-  /** Onde o céu o segura, em fração da altura do horizonte na tela. */
+  /** Onde o céu o segura quando nasce ou é solto: em fração da altura do horizonte na tela e, daí em diante, no mundo. */
   roof: number;
+  ceiling: number;
   aloft: boolean;
   /** Foi levado pela pessoa: o lugar dele é escolha dela. */
   moved: boolean;
   held: boolean;
   fresh: boolean;
+  /** Distância até a câmera quando foi pego. */
+  grab: number;
   offX: number;
   offY: number;
   restX: number;
@@ -429,58 +380,54 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
     tapSpin: 5,
     idleSpin: 0.12,
     seamLight: 1,
-    reflection: 1,
+    lineWidth: 1.5,
     currentPush: 1.6,
   };
 
   const shared = {
-    uHorizon: { value: space.horizonColor },
-    uMoon: { value: space.moonDirection },
-    uDeep: { value: new Color(0x011c3f) },
-    uLetter: { value: new Color(0x3597ff) },
-    uAccent: { value: new Color(0x85c0ff) },
-    uBright: { value: new Color(0xcfe6ff) },
-    uTime: { value: 0 },
+    ...UniformsUtils.clone(UniformsLib.fog),
+    ...lineUniforms(),
+    uGround: { value: space.horizonColor },
+    uWidth: { value: params.lineWidth },
   };
+  const skin = new ShaderMaterial({
+    fog: true,
+    vertexShader: BODY_VERTEX,
+    fragmentShader: BODY_FRAGMENT,
+    uniforms: shared,
+    // Atrás das próprias linhas, para a face não comer metade da espessura delas.
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
+  });
   const group = new Group();
   group.name = 'drift';
   const names = [...SHAPE_NAMES];
   const things: Thing[] = Array.from({ length: COUNT }, (_, i) => {
     const name = names.splice(Math.floor(rng.next() * names.length), 1)[0]!;
     const phase = rng.range(0, Math.PI * 2);
-    const body = new Mesh(
-      shapeGeometry(name),
-      new ShaderMaterial({
-        fog: true,
-        vertexShader: BODY_VERTEX,
-        fragmentShader: BODY_FRAGMENT,
-        uniforms: { ...UniformsUtils.clone(UniformsLib.fog), ...shared, uSeam: { value: 0 }, uTouch: { value: 0 }, uSea: { value: 0 }, uTurn: { value: new Matrix3() }, uPlanes: { value: planesOf(name) } },
-      }),
-    );
-    const reflection = new Mesh(
-      new PlaneGeometry(1, 1),
+    const geometry = shapeOf(name);
+    const body = new Mesh(geometry.body, skin);
+    const lines = new Mesh(
+      geometry.lines,
       new ShaderMaterial({
         fog: true,
         transparent: true,
         depthWrite: false,
-        vertexShader: REFLECTION_VERTEX,
-        fragmentShader: REFLECTION_FRAGMENT,
-        uniforms: {
-          ...UniformsUtils.clone(UniformsLib.fog),
-          ...shared,
-          uRadius: { value: 1 },
-          uLift: { value: 0 },
-          uSeed: { value: phase },
-        },
+        vertexShader: LINES_VERTEX,
+        fragmentShader: LINES_FRAGMENT,
+        uniforms: { ...shared, uSeam: { value: 0 }, uTouch: { value: 0 } },
       }),
     );
     body.name = name;
-    reflection.name = 'reflection';
-    reflection.frustumCulled = false;
-    group.add(body, reflection);
+    lines.name = 'lines';
+    lines.frustumCulled = false;
+    keepWidth(lines, shared);
+    body.add(lines);
+    group.add(body);
     return {
-      name, body, reflection, shape: SHAPES[name], phase,
-      radius: 2, toRadius: 2, roof: rng.range(0.36, 0.6), aloft: i >= COUNT - BORN_ALOFT, moved: false, held: false, fresh: false,
+      name, body, lines, shape: SHAPES[name], phase,
+      radius: 2, toRadius: 2, roof: rng.range(0.36, 0.6), ceiling: 0, aloft: i >= COUNT - BORN_ALOFT, moved: false, held: false, fresh: false, grab: 0,
       offX: 0, offY: 0, restX: 0, restZ: 0, toX: 0, toZ: 0, toLift: 0, x: 0, z: 0, lift: 0, vx: 0, vz: 0, vl: 0,
       flip: 0, yaw: rng.range(-0.7, 0.7), spin: 0, dip: 0, vDip: 0, tiltX: 0, tiltZ: 0, touch: 0,
     };
@@ -496,7 +443,6 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
   const euler = new Euler();
   const turn = new Quaternion();
   const lean = new Quaternion();
-  const spun = new Matrix4();
 
   /** Pixels por unidade do mundo, a uma unidade da câmera. */
   const focal = (): number => size.y / 2 / Math.tan((camera.fov * Math.PI) / 360);
@@ -518,7 +464,7 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
     return clamp(size.y / 2 - (-ray.y / Math.max(Math.hypot(ray.x, ray.z), 0.05)) * focal(), size.y * 0.1, size.y * 0.8);
   };
   const roofY = (thing: Thing, r: number): number =>
-    Math.max(EDGE + r * 1.3 + size.y * 0.02, horizon() * thing.roof);
+    Math.max(BORDER + r * 1.3 + size.y * 0.02, horizon() * thing.roof);
   /** Longe das bordas e dos textos, para dar para pegar de novo. */
   const besideText = (px: number, r: number): number => {
     const side = Math.min(size.x / 2, SHELL.side + r);
@@ -526,7 +472,7 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
   };
   const lowest = (px: number, r: number): number => {
     const overPlayer = Math.abs(px - size.x / 2) < SHELL.player.width / 2 + r;
-    return size.y - r - (overPlayer ? SHELL.player.height : EDGE);
+    return size.y - r - (overPlayer ? SHELL.player.height : BORDER);
   };
 
   // -------------------------------------------------------------------------
@@ -548,7 +494,7 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
     const slide = Math.abs(middle / depth - 1) * focal() * slack;
     const [mx, my] = [slide * SWAY.x + 4, slide * SWAY.y + 4];
     if (px !== besideText(px, r + mx)) return false;
-    if (py < r + EDGE + my || py > lowest(px, r + mx) - my - swell) return false;
+    if (py < r + BORDER + my || py > lowest(px, r + mx) - my - swell) return false;
     for (const slot of layout) {
       const s = slot.scale;
       const top = seen(slot.x, 10.4 * s, slot.z, 3.1 * s);
@@ -633,16 +579,6 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
       const score = apart * (0.55 + 0.45 * wish);
       const wave = aloft ? 0 : (matter.heightAt(x, z) * focal()) / depth;
       if (score <= bestScore || !isFree(spot.px, spot.py, spot.r, depth, slack, aloft ? 0 : (0.9 * swell * focal()) / depth, wave)) continue;
-      // Um objeto na frente da lua esconderia a coisa mais bonita do céu.
-      if (aloft) {
-        const moon = seen(
-          camera.position.x + space.moonDirection.x * 1e3,
-          camera.position.y + space.moonDirection.y * 1e3,
-          camera.position.z + space.moonDirection.z * 1e3,
-          32,
-        );
-        if (Math.hypot(moon.x - spot.px, moon.y - spot.py) < moon.r * 1.6 + spot.r) continue;
-      }
       best = spot;
       bestScore = score;
     }
@@ -651,6 +587,8 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
 
   /** Dá um lugar a quem ainda não foi levado pela pessoa. `only` limita aos que uma letra cobriu. */
   const settle = (first: boolean, only: (thing: Thing) => boolean) => {
+    // Os lugares são escolhidos na tela em que o mundo nasceu. Vistos de outro lado, eles ficam onde estão.
+    if (!first && !isFramed(camera, layout)) return;
     renderer.getSize(size);
     camera.updateMatrixWorld();
     // Sequência própria e sempre do começo: a mesma tela dá sempre os mesmos lugares.
@@ -687,6 +625,7 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
       thing.toRadius = spot.radius;
       thing.restX = spot.x;
       thing.restZ = spot.z;
+      if (thing.aloft) thing.ceiling = spot.lift;
       if (!first) continue;
       thing.radius = spot.radius;
       thing.x = spot.x;
@@ -715,6 +654,22 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
     return !thing.aloft && letters.pick(box.left + at.x, box.top + at.y) >= 0;
   };
 
+  /** Até onde sobe quem é solto agora: à vista de quem o soltou, e dali não sai mais. */
+  const ceilingFor = (thing: Thing): number => {
+    const { position: eye } = camera;
+    camera.getWorldDirection(ray);
+    const flat = Math.hypot(ray.x, ray.z);
+    const { x: lookX, z: lookZ } = ray;
+    const least = thing.lift + thing.radius * 0.5;
+    // De cima não há horizonte em que se apoiar.
+    if (-ray.y / Math.max(flat, 1e-3) > Math.tan((camera.fov * Math.PI) / 360)) return clamp(least + thing.radius * 3, 0, 45);
+    const at = seen(thing.toX, thing.toLift, thing.toZ, thing.radius);
+    aim(besideText(at.x, at.r), roofY(thing, at.r));
+    const ahead = (thing.toX - eye.x) * lookX + (thing.toZ - eye.z) * lookZ;
+    const reach = ahead / Math.max(ray.x * lookX + ray.z * lookZ, 0.05 * flat);
+    return Math.max(least, Math.min(80, eye.y + ray.y * reach));
+  };
+
   /** Solto acima disto, sobe. Abaixo, a água o segura. */
   const grasp = (thing: Thing): number => thing.radius * 1.4;
 
@@ -725,16 +680,9 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
       thing.vz += (k * k * (thing.toZ - thing.z) - 2 * k * thing.vz) * dt;
       thing.vl += (k * k * (thing.toLift - thing.lift) - 2 * k * thing.vl) * dt;
     } else {
-      const at = seen(thing.restX, thing.lift, thing.restZ, thing.radius);
       if (thing.aloft) {
-        // A tela muda de largura e a câmera passeia: no céu, ele nunca sai de vista.
-        aim(besideText(at.x, at.r), roofY(thing, at.r));
-        const t = (thing.restZ - camera.position.z) / Math.min(ray.z, -1e-3);
-        const roof = camera.position.y + ray.y * t;
-        const beside = besideText(at.x, at.r);
-        if (beside !== at.x) thing.restX = camera.position.x + ray.x * t;
         // Acelera para cima como a chuva e freia ao chegar.
-        const top = (roof - thing.lift) * 1.1;
+        const top = (thing.ceiling - thing.lift) * 1.1;
         thing.vl = top < thing.vl ? thing.vl + (top - thing.vl) * Math.min(1, dt * 4) : Math.min(top, thing.vl + params.riseSpeed * dt);
       } else {
         const drawing = world.drawing;
@@ -743,12 +691,10 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
           const speed = flow.length();
           if (speed > 1.5) flow.multiplyScalar(1.5 / speed);
           if (speed > 0) {
-            thing.restX += flow.x * params.currentPush * dt;
+            thing.restX = clamp(thing.restX + flow.x * params.currentPush * dt, BOUNDS.minX + 4, BOUNDS.maxX - 4);
             thing.restZ = clamp(thing.restZ + flow.y * params.currentPush * dt, BOUNDS.minZ + 6, NEAR_Z);
           }
         }
-        const beside = besideText(at.x, at.r);
-        if (beside !== at.x) thing.restX += ((beside - at.x) / focal()) * camera.position.distanceTo(point.set(thing.restX, 0, thing.restZ)) * Math.min(1, dt * 3);
         thing.vl += (-16 * thing.lift - 5.6 * thing.vl) * dt;
       }
       const k = 1.6;
@@ -791,6 +737,7 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
       thing.held = thing.fresh = thing.moved = true;
       thing.touch = Math.max(thing.touch, 0.6);
       [thing.toX, thing.toZ, thing.toLift] = [thing.x, thing.z, thing.lift];
+      thing.grab = point.set(thing.x, thing.lift, thing.z).distanceTo(camera.position);
     },
 
     dragTo(i, at) {
@@ -807,13 +754,9 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
         thing.offY = now.y - y;
       }
       const px = besideText(x + thing.offX, now.r);
-      aim(px, clamp(y + thing.offY, EDGE + now.r, lowest(px, now.r)));
-      const { position: eye } = camera;
-      const toSea = ray.y < -1e-4 ? -eye.y / ray.y : 1e6;
-      thing.toZ = clamp(ray.z < 0 ? eye.z + ray.z * toSea : NEAR_Z, FAR_Z, NEAR_Z);
-      const t = (thing.toZ - eye.z) / Math.min(ray.z, -1e-3);
-      thing.toX = clamp(eye.x + ray.x * t, BOUNDS.minX, BOUNDS.maxX);
-      thing.toLift = Math.max(0, eye.y + ray.y * t);
+      const py = clamp(y + thing.offY, BORDER + now.r, lowest(px, now.r));
+      dragPoint(camera, (px / size.x) * 2 - 1, 1 - (py / size.y) * 2, thing.grab, 2, point);
+      [thing.toX, thing.toLift, thing.toZ] = [point.x, point.y, point.z];
     },
 
     dragEnd(i) {
@@ -822,13 +765,16 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
       thing.held = false;
       thing.restX = thing.toX;
       thing.restZ = thing.toZ;
+      renderer.getSize(size);
       thing.aloft = thing.toLift > grasp(thing);
+      if (thing.aloft) thing.ceiling = ceilingFor(thing);
     },
 
     update({ dt, time, audio }) {
       renderer.getSize(size);
       const now = markOf();
-      if (now !== mark) {
+      // Tela nova com a câmera longe do começo: ficam onde estão, e se arrumam quando ela volta.
+      if (now !== mark && isFramed(camera, layout)) {
         mark = now;
         soon = 0.3;
         later = 6;
@@ -841,9 +787,9 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
       }
       if (later <= 0) {
         later = Infinity;
-        if (things.some(covered)) settle(false, covered);
+        if (isFramed(camera, layout) && things.some(covered)) settle(false, covered);
       }
-      if (!reducedMotion) shared.uTime.value = time;
+      shared.uWidth.value = params.lineWidth;
 
       for (let i = 0; i < COUNT; i++) {
         const thing = things[i]!;
@@ -890,16 +836,9 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
         euler.order = 'XYZ';
         thing.body.quaternion.multiplyQuaternions(turn, lean);
 
-        const { uniforms } = thing.body.material;
-        uniforms.uTouch!.value = 0.35 * thing.touch;
-        uniforms.uSeam!.value = params.seamLight * (0.35 + 0.45 * audio.level + 0.7 * thing.touch);
-        uniforms.uSea!.value = sea;
-        (uniforms.uTurn!.value as Matrix3).setFromMatrix4(spun.makeRotationFromQuaternion(thing.body.quaternion));
-        const mirror = thing.reflection.material.uniforms;
-        thing.reflection.position.set(x, sea, z);
-        mirror.uRadius!.value = radius;
-        mirror.uLift!.value = params.reflection * (1 - smooth(thing.lift / (radius * 5)));
-        thing.reflection.visible = mirror.uLift!.value > 0.01;
+        const { uniforms } = thing.lines.material;
+        uniforms.uTouch!.value = thing.touch;
+        uniforms.uSeam!.value = params.seamLight * (0.3 + 0.55 * audio.level + 0.6 * thing.touch);
       }
     },
     dispose: () => disposeTree(group),

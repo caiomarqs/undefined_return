@@ -1,20 +1,14 @@
-// O desenho da pessoa como correnteza (#517): luz que corre no sentido do traço e carrega a música.
+// O desenho da pessoa como correnteza (#517, #514): um feixe de linhas que corre no sentido do traço,
+// com pulsos de luz que levam a música por ele.
 import {
   BufferAttribute,
-  Color,
-  CustomBlending,
   DataTexture,
   DoubleSide,
   FloatType,
   Group,
   InstancedBufferGeometry,
-  MaxEquation,
-  BufferGeometry,
   Mesh,
-  OneFactor,
-  OneMinusSrcAlphaFactor,
   type PerspectiveCamera,
-  Points,
   RGBAFormat,
   ShaderMaterial,
   Vector2,
@@ -23,6 +17,8 @@ import {
 } from 'three';
 import { BOUNDS, type CreateDrawing, type GesturePoint, type Space } from '../../core/contract';
 import { disposeTree } from '../../core/dispose';
+import { keepWidth, LINE_FRAGMENT, lineUniforms, RAMP } from '../lines';
+import { isFramed } from '../view';
 
 type Layout = Space['layout'];
 
@@ -38,13 +34,15 @@ const MIN_SPACING = 0.75;
 const MAX_SPACING = 6;
 const MIN_LENGTH = 7;
 const STUB = 9;
-const ACROSS = 8;
-const SPARKS = 150;
+/** Linhas do feixe, do meio (0) às bordas (-1 e 1). */
+const LINES = [-1, -0.5, 0, 0.5, 1] as const;
+/** As duas metades do leito, um pouco mais largo que as linhas. */
+const BED = [[-1.3, 0], [0, 1.3]] as const;
 
 /** Passado da música que escorre pelo traço. */
 const HISTORY = 128;
 const HISTORY_RATE = 30;
-/** Volta exata de todos os ruídos, para o tempo não perder precisão nem dar salto. */
+/** Volta exata de todos os pulsos, para o tempo não perder precisão nem dar salto. */
 const WRAP = 65536;
 
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
@@ -73,7 +71,7 @@ const MEASURE = PLANE * 2;
 export const SHAPE_SIZE = PLANE * 3;
 
 export interface Path {
-  /** x, lift, z, sky | tangente, tone | distância percorrida, largura. */
+  /** x, lift, z, sky | tangente, tone | distância percorrida, largura, lado do feixe em dois números. */
   readonly shape: Float32Array;
   /** Linhas em uso, com a ponta. */
   readonly count: number;
@@ -89,6 +87,14 @@ export interface Path {
   /** Refaz a ponta, as tangentes e as larguras. */
   settle(eye: Vector3, width: number): void;
 }
+
+/** Uma direção em dois números, sem emenda: o octaedro aberto num quadrado. */
+const packSide = (shape: Float32Array, at: number, x: number, y: number, z: number): void => {
+  const sum = Math.abs(x) + Math.abs(y) + Math.abs(z);
+  const [u, v] = [x / sum, z / sum];
+  shape[at] = y >= 0 ? u : (1 - Math.abs(v)) * (u >= 0 ? 1 : -1);
+  shape[at + 1] = y >= 0 ? v : (1 - Math.abs(u)) * (v >= 0 ? 1 : -1);
+};
 
 /**
  * Traço em linhas de distância igual, seja qual for o número de pontos. Ao encher, perde uma linha sim, outra não,
@@ -244,14 +250,14 @@ export function createPath(shape: Float32Array, onShift: (from: number, to: numb
         shape[TANGENT + at] = d > 1e-4 ? dx / d : 1;
         shape[TANGENT + at + 1] = d > 1e-4 ? dy / d : 0;
         shape[TANGENT + at + 2] = d > 1e-4 ? dz / d : 0;
-        // Suaviza a perspectiva: ao longe o traço não some, e perto não vira um tapete.
+        // Suaviza a perspectiva de quem desenhou: ao longe o feixe não some, e perto não vira um tapete.
         const away = Math.hypot(shape[at]! - eye.x, shape[at + 1]! - eye.y, shape[at + 2]! - eye.z);
         shape[MEASURE + at + 1] = clamp((away / 75) ** 0.6, 0.55, 1.7);
       }
-      // Numa curva mais fechada que a faixa, o lado de dentro dobraria sobre si mesmo: ali ela afina.
-      for (let i = 1; i < count - 1; i++) {
+      // Numa curva mais fechada que o feixe, o lado de dentro dobraria sobre si mesmo: ali ele afina.
+      for (let i = 0; i < count; i++) {
         const at = i * 4;
-        // Só conta o que vira para o lado da faixa. Subir do mar para o céu não a dobra.
+        // Só conta o que vira para o lado do feixe. Subir do mar para o céu não o dobra.
         const inSky = shape[at + 3]!;
         const tx = shape[TANGENT + at]!;
         const ty = shape[TANGENT + at + 1]!;
@@ -263,20 +269,25 @@ export function createPath(shape: Float32Array, onShift: (from: number, to: numb
         const sx = ty * uz - tz * uy;
         const sy = tz * ux - tx * uz;
         const sz = tx * uy - ty * ux;
+        const wide = Math.hypot(sx, sy, sz);
+        // Deitado no mar, o feixe tem o lado do mar. No céu, o de quem o desenhou, e fica assim para sempre.
+        if (wide > 1e-3) packSide(shape, MEASURE + at + 2, sx / wide, sy / wide, sz / wide);
+        else packSide(shape, MEASURE + at + 2, 1, 0, 0);
+        if (i === 0 || i === count - 1) continue;
         const turn =
           Math.abs(
             (shape[TANGENT + at + 4]! - shape[TANGENT + at - 4]!) * sx +
               (shape[TANGENT + at + 5]! - shape[TANGENT + at - 3]!) * sy +
               (shape[TANGENT + at + 6]! - shape[TANGENT + at - 2]!) * sz,
-          ) / Math.max(Math.hypot(sx, sy, sz), 1e-3);
+          ) / Math.max(wide, 1e-3);
         const radius = (shape[MEASURE + at + 4]! - shape[MEASURE + at - 4]!) / Math.max(turn, 1e-3);
-        shape[MEASURE + at + 1] = Math.min(shape[MEASURE + at + 1]!, Math.max(1.4, radius * 1.1) / width);
+        shape[MEASURE + at + 1] = Math.min(shape[MEASURE + at + 1]!, Math.max(0.25, radius * 0.55) / width);
       }
       for (let way = 1; way >= -1; way -= 2) {
         for (let i = way > 0 ? 1 : count - 2; i >= 0 && i < count; i += way) {
           const at = MEASURE + i * 4;
           const gone = Math.abs(shape[at]! - shape[at - way * 4]!);
-          shape[at + 1] = Math.min(shape[at + 1]!, shape[at + 1 - way * 4]! + (0.3 * gone) / width);
+          shape[at + 1] = Math.min(shape[at + 1]!, shape[at + 1 - way * 4]! + (0.12 * gone) / width);
         }
       }
       stale = stubbed ? 0 : fixed;
@@ -343,24 +354,15 @@ export function traceGesture(points: readonly GesturePoint[], layout: Layout, ca
 // ---------------------------------------------------------------------------
 // Desenho
 
-const NOISE = /* glsl */ `
-  float lattice(ivec2 p) {
-    uint h = uint(p.x & 255) * 374761393u + uint(p.y & 255) * 668265263u;
-    h = (h ^ (h >> 13)) * 1274126177u;
-    return float((h ^ (h >> 16)) >> 8) / 16777215.0;
-  }
-  float noise(vec2 p) {
-    vec2 cell = floor(p);
-    vec2 f = p - cell;
-    ivec2 i = ivec2(cell);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(
-      mix(lattice(i), lattice(i + ivec2(1, 0)), f.x),
-      mix(lattice(i + ivec2(0, 1)), lattice(i + ivec2(1, 1)), f.x), f.y);
+/** Cada linha do feixe começa e acaba num ponto, em degraus. O leito acompanha. */
+const WITHIN = /* glsl */ `
+  float within(float v, float walked, float total) {
+    return step(abs(v) * min(5.0, total * 0.2), walked) * step(abs(v) * min(8.0, total * 0.25), total - walked);
   }
 `;
 
-const RIVER = /* glsl */ `
+const VERTEX = /* glsl */ `
+  ${WITHIN}
   uniform highp sampler2D uShape;
   uniform highp sampler2D uSea;
   uniform highp sampler2D uPast;
@@ -370,12 +372,22 @@ const RIVER = /* glsl */ `
   uniform vec4 uRows[${SLOTS}];
   uniform float uNow;
   uniform float uHead;
-  uniform float uFlow;
   uniform float uClock;
   uniform float uWidth;
+  uniform float uLine;
   uniform float uReaction;
   uniform float uStill;
   uniform float uCamera;
+  uniform vec2 uView;
+  uniform float uRatio;
+  varying vec3 vLine;
+  varying float vAlong;
+  varying float vPhase;
+  varying float vTone;
+  varying float vLoud;
+  varying float vAlpha;
+  // leito: distância do meio, quanto já andou, comprimento, 1 se é leito
+  varying vec4 vBed;
 
   struct River {
     vec3 place;
@@ -385,6 +397,12 @@ const RIVER = /* glsl */ `
     float tone;
     float sky;
   };
+
+  vec3 unpackSide(vec2 p) {
+    vec3 n = vec3(p.x, 1.0 - abs(p.x) - abs(p.y), p.y);
+    if (n.y < 0.0) n.xz = (1.0 - abs(n.zx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.z >= 0.0 ? 1.0 : -1.0);
+    return normalize(n);
+  }
 
   /** Ponto do traço na linha \`row\`, a \`v\` do meio (-1 a 1). */
   River river(int slot, int row, float v) {
@@ -400,16 +418,10 @@ const RIVER = /* glsl */ `
     r.tone = b.w;
     // O grave corre largo, o agudo, fino.
     r.reach = c.y * uWidth * mix(1.15, 0.8, smoothstep(0.25, 0.75, b.w));
-    vec2 flatSide = length(b.xz) > 1e-3 ? normalize(vec2(-b.z, b.x)) : vec2(1.0, 0.0);
-    r.side = vec3(flatSide.x, 0.0, flatSide.y);
+    r.side = unpackSide(c.zw);
     r.place = vec3(a.x, a.y + (1.0 - a.w) * sea, a.z);
-    if (a.w > 0.0) {
-      vec3 facing = cross(b.xyz, cameraPosition - r.place);
-      facing = length(facing) > 1e-3 ? normalize(facing) : r.side;
-      r.side = normalize(mix(r.side, facing, a.w) + vec3(0.0, 1e-4, 0.0));
-      // Suspenso, o rio ondula sozinho.
-      r.place.y += a.w * (sin(c.x * 0.09 - uClock * 0.7) + 0.5 * sin(c.x * 0.21 - uClock * 1.1)) * 0.9;
-    }
+    // Suspenso, o rio ondula sozinho.
+    r.place.y += a.w * (sin(c.x * 0.09 - uClock * 0.7) + 0.5 * sin(c.x * 0.21 - uClock * 1.1)) * 0.9;
     r.place += r.side * v * r.reach;
     return r;
   }
@@ -429,14 +441,13 @@ const RIVER = /* glsl */ `
   }
 
   /** O que este trecho ouve: um pouco do agora e, mais forte, o que entrou no começo do traço e vem descendo. */
-  vec3 heard(float walked, float total, float tone) {
-    vec3 share = listening(tone);
+  float heard(float walked, float total, float tone) {
     float delay = min(walked / 55.0, 3.4 * walked / max(total, 1.0)) * uStill;
     vec4 now = past(0.0);
     vec4 then = past(delay);
     vec3 level = 0.35 * now.xyz + 0.7 * then.xyz;
     level.x = min(level.x + 0.12 * now.w + 0.3 * then.w, 1.25);
-    return share * level * uReaction;
+    return dot(listening(tone), level) * uReaction;
   }
 
   /** Aproxima só a profundidade, sem mexer na tela: a malha do mar tem folga em relação a heightAt. */
@@ -452,195 +463,82 @@ const RIVER = /* glsl */ `
     // Some do começo para o fim, levado pela própria corrente.
     return born * smoothstep(0.0, 0.4, walked / max(stroke.x, 1.0) + 0.4 - stroke.z * 1.4);
   }
-`;
-
-const RIBBON_VERTEX = /* glsl */ `
-  ${RIVER}
-  varying float vAlong;
-  varying float vAcross;
-  varying float vReach;
-  varying float vAlive;
-  varying float vHead;
-  varying float vSky;
-  varying vec2 vEnds;
-  varying vec2 vWater;
-  varying vec3 vHeard;
-  varying vec3 vShare;
-  flat varying float vSeed;
 
   void main() {
     vec4 stroke = uStrokes[gl_InstanceID];
     vec4 rows = uRows[gl_InstanceID];
-    if (rows.x < 2.0) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    if (rows.x < 2.0 || position.y > rows.x - 0.5) return;
+    float v = position.x;
+    int row = int(position.y);
+    bool last = position.y > rows.x - 1.5;
+    River r = river(gl_InstanceID, row, v);
+    float walked = r.along - rows.y;
+    vec4 p = above(r.place, r.sky, rows.z);
+    vBed = vec4(v, walked, stroke.x, 0.0);
+    if (position.z == 0.0) {
+      vBed.w = 1.0;
+      vAlpha = alive(stroke, walked) * (1.0 - r.sky);
+      gl_Position = p;
       return;
     }
-    River r = river(gl_InstanceID, int(min(position.y, rows.x - 1.0)), position.x);
-    float walked = r.along - rows.y;
+    vec4 q = above(river(gl_InstanceID, last ? row - 1 : row + 1, v).place, r.sky, rows.z);
+    // Direção na tela, sem dividir por w: vale também para quem está atrás da câmera.
+    vec2 along = (q.xy * p.w - p.xy * q.w) * uView * (last ? -1.0 : 1.0);
+    along = length(along) > 1e-6 ? normalize(along) : vec2(0.0, 1.0);
+    vec2 across = vec2(-along.y, along.x);
+
+    // Linhas que ficariam coladas somem, e o feixe vira uma linha só.
+    vec4 s = projectionMatrix * vec4(mat3(viewMatrix) * r.side * r.reach * 0.5, 0.0);
+    float gap = abs(dot((s.xy * p.w - p.xy * s.w) / max(p.w * p.w, 1e-3) * uView, across)) / uRatio;
+    float edge = abs(v);
+    float inside = within(v, walked, stroke.x);
+
+    vLoud = heard(walked, stroke.x, r.tone);
     vAlong = r.along;
-    vAcross = position.x;
-    vReach = r.reach;
-    vSky = r.sky;
-    vSeed = rows.w;
-    vWater = r.place.xz;
-    vEnds = vec2(walked, stroke.x - walked);
-    vShare = listening(r.tone);
-    vHeard = heard(walked, stroke.x, r.tone);
-    vAlive = alive(stroke, walked);
-    vHead = stroke.w;
-    gl_Position = above(r.place, r.sky, rows.z);
+    vPhase = rows.w + v * 0.77;
+    vTone = mix(0.5, 0.3, edge) + 0.3 * vLoud + stroke.w * exp(-(stroke.x - walked) * 0.25);
+    vAlpha = alive(stroke, walked) * inside * mix(1.0, smoothstep(1.6, 4.0, gap), smoothstep(0.0, 0.4, edge));
+    float half_ = max(0.5, uLine * uRatio * 0.5 * (edge < 0.25 ? 1.35 : 1.0) * (1.0 + 0.35 * min(vLoud, 1.0)));
+    p.xy += across * position.z * (half_ + 1.0) / uView * p.w;
+    vLine = vec3(position.z * (half_ + 1.0), half_, 1.0) * p.w;
+    gl_Position = p;
   }
 `;
 
-const LIGHT = /* glsl */ `
-  uniform vec3 uLetter;
-  uniform vec3 uAccent;
-  uniform vec3 uBright;
-  /** Cobre o fundo em vez de somar: assim nenhum trecho passa do branco azulado. */
-  vec4 light(float power) {
-    float t = 1.0 - exp(-power);
-    vec3 color = mix(uLetter, uAccent, smoothstep(0.4, 0.85, t));
-    return vec4(mix(color, uBright, smoothstep(0.7, 1.0, t)), t);
-  }
-`;
-
-const RIBBON_FRAGMENT = /* glsl */ `
+const FRAGMENT = /* glsl */ `
   uniform float uFlow;
-  uniform float uClock;
   uniform float uGlow;
   varying float vAlong;
-  varying float vAcross;
-  varying float vReach;
-  varying float vAlive;
-  varying float vHead;
-  varying float vSky;
-  varying vec2 vEnds;
-  varying vec2 vWater;
-  varying vec3 vHeard;
-  varying vec3 vShare;
-  flat varying float vSeed;
-  ${NOISE}
-  ${LIGHT}
+  varying float vPhase;
+  varying float vTone;
+  varying float vLoud;
+  varying float vAlpha;
+  varying vec4 vBed;
+  uniform vec3 uGround;
+  ${WITHIN}
+  ${RAMP}
+  ${LINE_FRAGMENT}
 
-  /** Fio de luz: a linha onde o ruído passa pelo meio. \`rate\` é a pressa em relação à corrente. */
-  float thread(float along, float across, float rate, float stretch, float fine, float sharp, float pixel) {
-    float n = noise(vec2((along - uFlow * rate) * stretch, across * fine + vSeed * 17.0 + fine * 9.0));
-    float line = 1.0 - abs(n * 2.0 - 1.0);
-    // Mais fino que um pixel, o fio vira a média dele, e não um pontilhado.
-    return mix(pow(line, sharp), 1.3 / sharp, smoothstep(0.1, 0.5, pixel * fine));
+  /** Pulso que anda no sentido do traço: frente nítida e cauda curta. */
+  float pulse(float period, float rate, float tail) {
+    float ahead = 1.0 - fract((vAlong - uFlow * rate) / period + vPhase);
+    return exp(-ahead * period / tail) * smoothstep(0.0, 0.25, ahead * period);
   }
 
   void main() {
-    if (vAlive <= 0.001) discard;
-    // As pontas afinam e se desmancham, em vez de terminar num corte.
-    float total = vEnds.x + vEnds.y;
-    float close = min(vEnds.x / min(11.0, total * 0.45), vEnds.y / min(6.0, total * 0.45));
-    float taper = 0.45 + 0.55 * smoothstep(0.0, 1.0, close);
-    float bend = noise(vec2((vAlong - uFlow * 0.5) * 0.0625, vSeed * 31.0)) - 0.5;
-    float bend2 = noise(vec2((vAlong - uFlow) * 0.1875, vSeed * 13.0)) - 0.5;
-    float r = vAcross / taper + (bend * 0.5 + bend2 * 0.2) * (1.0 - vAcross * vAcross);
-    float across = r * vReach;
-    float pixel = fwidth(vAcross) * vReach;
-    float edge = 1.0 - smoothstep(0.5, 1.0, abs(vAcross));
-
-    float loud = vHeard.x + vHeard.y + vHeard.z;
-    float swell = 0.3 + 0.12 * vHeard.x;
-    float halo = exp(-r * r * 3.4) * edge;
-    float body = exp(-r * r / (swell * swell));
-
-    // A luz vem em golfadas, nunca como uma faixa lisa.
-    float surge = noise(vec2((vAlong - uFlow) * 0.0625, across * 0.14 + vSeed * 7.0));
-    float tear = noise(vec2((vAlong - uFlow * 0.75) * 0.1875, across * 0.4 + vSeed * 23.0));
-    surge = 0.2 + 1.2 * smoothstep(0.25, 0.8, 0.65 * surge + 0.35 * tear);
-    float ends = smoothstep(0.0, 0.7, close * 1.5 + (tear - 0.5) * smoothstep(1.0, 0.0, close)) * smoothstep(0.0, 0.25, close);
-
-    float wide = thread(vAlong, across + bend * 3.0, 0.75, 0.03125, 0.55, 14.0, pixel);
-    float fine = thread(vAlong, across + bend2 * 2.0, 1.0, 0.0625, 0.95, 11.0, pixel);
-    float hair = thread(vAlong, across - bend * 2.0, 1.25, 0.09375, 2.0, 9.0, pixel);
-    float threads = wide * (0.8 + 0.6 * vShare.x) + fine * (0.7 + 0.8 * vHeard.y) + hair * (0.35 + 1.3 * vHeard.z);
-
-    // Quebrada pela água: a mesma luz, partida nas marolas em volta. No céu, vira névoa rasgada.
-    float chop = noise(vec2(vWater.x * 0.35 + uClock * 0.25, vWater.y * 1.1 + vSeed));
-    chop = mix(0.35 + 1.3 * smoothstep(0.3, 0.75, chop), 0.2 + 1.1 * smoothstep(0.3, 0.75, tear), vSky);
-    // Espuma rendada: fica nas bordas entre bolhas de ruído, não dentro delas.
-    float lace = thread(vAlong, across + tear * 2.0, 0.75, 0.5, 1.3, 5.0, pixel)
-      * (0.35 + 1.3 * noise(vec2((vAlong - uFlow * 0.75) * 1.5, across * 2.7 + 40.0)));
-    float foam = lace * smoothstep(0.7, 1.3, surge) * (1.0 - smoothstep(0.3, 1.0, pixel * 1.6));
-
-    // O corpo nunca chega ao branco: quem brilha são os fios e a espuma.
-    float water = halo * chop * (0.3 + 0.34 * loud) + body * (0.4 + surge) * chop * (0.36 + 0.5 * loud);
-    // Longe, a faixa deitada vira meia dúzia de pixels: a luz se concentra neles para o desenho não se perder.
-    float far = 1.0 + 2.2 * smoothstep(0.04, 0.35, pixel);
-    float power = 0.95 * (1.0 - exp(-water * far))
-      + exp(-r * r * 5.0) * edge * threads * (0.3 + surge) * (0.95 + 1.7 * loud) * far
-      + exp(-r * r * 7.0) * foam * (0.6 + 1.6 * loud);
-    // A ponta que segue o dedo.
-    power = power * ends + vHead * exp(-vEnds.y * 0.28) * exp(-r * r * 7.0) * smoothstep(0.0, 1.2, vEnds.y) * smoothstep(0.0, 1.2, vEnds.x) * 1.4;
-    vec4 color = light(power * uGlow * vAlive);
-    if (color.a < 0.003) discard;
-    gl_FragColor = vec4(color.rgb, 1.0);
+    if (vBed.w > 0.5) {
+      // Chapado e opaco: por baixo do feixe, as linhas do mar ficam escondidas.
+      gl_FragColor = vec4(uGround, vAlpha * within(vBed.x, vBed.y, vBed.z));
+      #include <colorspace_fragment>
+      return;
+    }
+    float light = pulse(32.0, 1.5, 3.5) + 0.6 * pulse(16.0, 1.0, 1.6);
+    float tone = vTone + light * (0.34 + 0.8 * vLoud);
+    float cover = lineCover() * vAlpha * min(1.0, uGlow * (0.8 + tone));
+    if (cover < 0.004) discard;
+    gl_FragColor = vec4(ramp(min(1.0, tone * uGlow)), cover);
     #include <colorspace_fragment>
-    gl_FragColor = vec4(gl_FragColor.rgb * color.a, color.a);
-  }
-`;
-
-const SPARK_VERTEX = /* glsl */ `
-  uniform float uPixels;
-  uniform float uSparks;
-  uniform float uRise;
-  attribute vec3 meta;
-  varying float vPower;
-  void main() {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    gl_PointSize = 1.0;
-    vPower = 0.0;
-    int slot = int(meta.x);
-    vec4 stroke = uStrokes[slot];
-    vec4 rows = uRows[slot];
-    if (rows.x < 2.0) return;
-    // O trajeto dobra de tamanho em degraus, para as faíscas não pularem enquanto o traço cresce.
-    float total = 24.0 * exp2(ceil(log2(max(stroke.x, 24.0) / 24.0)));
-    float walked = mod(position.x * total + uFlow * (0.7 + 0.6 * position.y), total);
-    if (walked >= stroke.x) return;
-    float at = min(walked / rows.z, rows.x - 1.001);
-    int row = int(at);
-    float v = (position.z * 2.0 - 1.0) * 0.55 + 0.12 * sin(uClock * (0.8 + position.y) + meta.z * 40.0);
-    River a = river(slot, row, v);
-    River b = river(slot, row + 1, v);
-    vec3 place = mix(a.place, b.place, fract(at));
-    float sky = mix(a.sky, b.sky, fract(at));
-    float tone = mix(a.tone, b.tone, fract(at));
-    vec3 hears = heard(walked, stroke.x, tone);
-    float loud = hears.x + hears.y + hears.z;
-
-    // Uma parte se solta e cai para cima, como a chuva deste mundo.
-    float age = fract(meta.z + uClock * (0.09 + 0.1 * position.y));
-    float loose = step(0.35, meta.y);
-    float shown = mix(1.0, smoothstep(0.0, 0.12, age) * (1.0 - age) * 1.7, loose);
-    place.y += loose * age * age * (4.0 + 6.0 * position.y + 9.0 * sky) * (0.7 + 0.8 * loud) * uRise + 0.12;
-    float twinkle = 0.55 + 0.45 * sin(uClock * (2.0 + 5.0 * position.y) + meta.z * 60.0) * uStill;
-    vPower = shown * twinkle * alive(stroke, walked) * uSparks * (0.6 + 1.2 * loud + 1.2 * hears.z)
-      * smoothstep(0.0, 5.0, walked) * smoothstep(0.0, 3.0, stroke.x - walked);
-    vec4 seen = above(place, sky, rows.z);
-    float size = uPixels * (0.17 + 0.2 * position.y * position.y + 0.08 * loud) / sqrt(seen.w * 60.0);
-    // Menor que um pixel e meio, a faísca perde brilho em vez de encolher.
-    vPower *= min(1.0, size / 3.0);
-    gl_PointSize = clamp(size, 3.0, 14.0);
-    if (vPower > 0.01) gl_Position = seen;
-  }
-`;
-
-const SPARK_FRAGMENT = /* glsl */ `
-  varying float vPower;
-  uniform float uGlow;
-  ${LIGHT}
-  void main() {
-    float d = length(gl_PointCoord * 2.0 - 1.0);
-    float fall = max(1.0 - d, 0.0);
-    vec4 color = light(vPower * uGlow * 4.0 * fall * fall);
-    gl_FragColor = vec4(color.rgb, 1.0);
-    #include <colorspace_fragment>
-    gl_FragColor = vec4(gl_FragColor.rgb * color.a, color.a);
   }
 `;
 
@@ -676,17 +574,16 @@ interface Stroke {
 const FLOW_REACH = 7;
 
 export const createDrawing: CreateDrawing = (ctx) => {
-  const { scene, camera, renderer, gesture, world, reducedMotion } = ctx;
+  const { scene, camera, gesture, world, reducedMotion } = ctx;
   const { space, matter } = world;
   if (!space || !matter) throw new Error('current: space e matter precisam existir antes do desenho');
   const rng = ctx.rng.fork('current');
   const params = {
     glow: 1,
-    width: 6,
+    width: 3.2,
+    lineWidth: 1.5,
     speed: 9,
     reaction: 1,
-    sparks: 1,
-    sparkRise: 1,
     push: 1,
     pushSeconds: 3.5,
     fadeSeconds: 2.6,
@@ -717,6 +614,8 @@ export const createDrawing: CreateDrawing = (ctx) => {
   const measures = Array.from({ length: SLOTS }, () => new Vector4());
   const rows = Array.from({ length: SLOTS }, () => new Vector4(0, 0, 1, rng.next()));
   const uniforms = {
+    ...lineUniforms(),
+    uGround: { value: space.horizonColor },
     uShape: { value: shapeTexture },
     uSea: { value: seaTexture },
     uPast: { value: pastTexture },
@@ -727,68 +626,47 @@ export const createDrawing: CreateDrawing = (ctx) => {
     uFlow: { value: rng.range(0, 900) },
     uClock: { value: rng.range(0, 900) },
     uWidth: { value: params.width },
+    uLine: { value: params.lineWidth },
     uReaction: { value: 1 },
     uStill: { value: reducedMotion ? 0 : 1 },
     uCamera: { value: 20 },
     uGlow: { value: 1 },
-    uSparks: { value: 1 },
-    uRise: { value: 1 },
-    uPixels: { value: 900 },
-    uLetter: { value: new Color(0x3597ff) },
-    uAccent: { value: new Color(0x85c0ff) },
-    uBright: { value: new Color(0xcfe6ff) },
   };
-  const material = (vertexShader: string, fragmentShader: string) =>
-    new ShaderMaterial({
-      uniforms,
-      vertexShader,
-      fragmentShader,
-      transparent: true,
-      depthWrite: false,
-      blending: CustomBlending,
-      blendSrc: OneFactor,
-      blendDst: OneMinusSrcAlphaFactor,
-    });
 
-  const ribbon = new InstancedBufferGeometry();
-  const grid = new Float32Array(ROWS * (ACROSS + 1) * 3);
-  const index = new Uint16Array((ROWS - 1) * ACROSS * 6);
-  for (let r = 0, q = 0; r < ROWS; r++) {
-    for (let c = 0; c <= ACROSS; c++) {
-      const at = r * (ACROSS + 1) + c;
-      grid[at * 3] = (c / ACROSS) * 2 - 1;
-      grid[at * 3 + 1] = r;
-      if (r === ROWS - 1 || c === ACROSS) continue;
-      const below = at + ACROSS + 1;
-      for (const v of [at, below, at + 1, at + 1, below, below + 1]) index[q++] = v;
+  const bundle = new InstancedBufferGeometry();
+  const grid = new Float32Array(ROWS * (LINES.length + BED.length) * 2 * 3);
+  const index = new Uint16Array((ROWS - 1) * (LINES.length + BED.length) * 6);
+  let q = 0;
+  // O leito vem antes das linhas no mesmo desenho: onde dois traços se cruzam, um passa por cima do outro inteiro.
+  BED.forEach(([left, right], k) => {
+    for (let r = 0; r < ROWS; r++) {
+      const at = (k * ROWS + r) * 2;
+      grid.set([left, r, 0, right, r, 0], at * 3);
+      if (r < ROWS - 1) for (const n of [at, at + 2, at + 1, at + 1, at + 2, at + 3]) index[q++] = n;
     }
-  }
-  ribbon.setAttribute('position', new BufferAttribute(grid, 3));
-  ribbon.setIndex(new BufferAttribute(index, 1));
-  ribbon.instanceCount = SLOTS;
+  });
+  LINES.forEach((v, k) => {
+    for (let r = 0; r < ROWS; r++) {
+      const at = ((BED.length + k) * ROWS + r) * 2;
+      grid.set([v, r, -1, v, r, 1], at * 3);
+      if (r < ROWS - 1) for (const n of [at, at + 2, at + 1, at + 1, at + 2, at + 3]) index[q++] = n;
+    }
+  });
+  bundle.setAttribute('position', new BufferAttribute(grid, 3));
+  bundle.setIndex(new BufferAttribute(index, 1));
+  bundle.instanceCount = SLOTS;
 
-  const cloud = new BufferGeometry();
-  const seeds = new Float32Array(SLOTS * SPARKS * 3);
-  const metas = new Float32Array(SLOTS * SPARKS * 3);
-  for (let i = 0; i < SLOTS * SPARKS; i++) {
-    for (let k = 0; k < 3; k++) seeds[i * 3 + k] = rng.next();
-    metas.set([Math.floor(i / SPARKS), rng.next(), rng.next()], i * 3);
-  }
-  cloud.setAttribute('position', new BufferAttribute(seeds, 3));
-  cloud.setAttribute('meta', new BufferAttribute(metas, 3));
-
-  const band = new Mesh(ribbon, material(RIBBON_VERTEX, RIBBON_FRAGMENT));
-  band.material.side = DoubleSide;
-  const sparks = new Points(cloud, material(RIVER + SPARK_VERTEX, SPARK_FRAGMENT));
-  // Vale o mais claro: a faísca nunca escurece o fio que está atrás dela.
-  sparks.material.blendEquation = MaxEquation;
+  const lines = new Mesh(
+    bundle,
+    new ShaderMaterial({ uniforms, vertexShader: VERTEX, fragmentShader: FRAGMENT, transparent: true, depthWrite: false, side: DoubleSide }),
+  );
+  keepWidth(lines, uniforms);
+  lines.frustumCulled = false;
+  // Antes das outras linhas: as letras e a chuva passam por cima.
+  lines.renderOrder = -1;
   const root = new Group();
   root.name = 'current';
-  // Antes do halo das letras: o escurecido atrás da palavra completa cobre a correnteza também.
-  band.renderOrder = -2;
-  sparks.renderOrder = -1;
-  band.frustumCulled = sparks.frustumCulled = false;
-  root.add(band, sparks);
+  root.add(lines);
   scene.add(root);
 
   let arrivals = 0;
@@ -870,6 +748,8 @@ export const createDrawing: CreateDrawing = (ctx) => {
   };
   let origin: Stroke | null = null;
   const layGesture = () => {
+    // Se a pessoa está em outro ponto de vista, o traço fica onde está, com as letras que nasceram nele.
+    if (origin && !isFramed(camera, space.layout)) return;
     marked = markOf();
     const nodes = traceGesture(gesture.points, space.layout, camera);
     if (!nodes.length) return;
@@ -910,7 +790,7 @@ export const createDrawing: CreateDrawing = (ctx) => {
       );
     }
     const target = high ? 1 : 0;
-    // Entre deitada na água e de frente para quem olha, a faixa gira aos poucos.
+    // Entre deitado na água e de frente para quem desenha, o feixe gira aos poucos.
     if (first) sky = target;
     else sky += (target - sky) * (1 - Math.exp(-lastRay.distanceTo(ray) / (high ? 0.05 : 0.02)));
     if (Math.abs(target - sky) < 0.02) sky = target;
@@ -930,7 +810,6 @@ export const createDrawing: CreateDrawing = (ctx) => {
     live = null;
   };
 
-  const buffer = new Vector2();
   let cursor = 0;
   let head = 0;
   const heard = { bass: 0, mid: 0, high: 0, beat: 0 };
@@ -1024,10 +903,8 @@ export const createDrawing: CreateDrawing = (ctx) => {
       uniforms.uWidth.value = params.width;
       uniforms.uReaction.value = params.reaction * (reducedMotion ? 0.7 : 1);
       uniforms.uGlow.value = params.glow;
-      uniforms.uSparks.value = params.sparks;
-      uniforms.uRise.value = params.sparkRise;
+      uniforms.uLine.value = params.lineWidth;
       uniforms.uCamera.value = Math.max(4, camera.position.y);
-      uniforms.uPixels.value = renderer.getDrawingBufferSize(buffer).y / 2 / Math.tan((camera.fov * Math.PI) / 360);
 
       let total = 0;
       for (let i = 0; i < SLOTS; i++) {

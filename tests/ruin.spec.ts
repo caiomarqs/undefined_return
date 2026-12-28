@@ -17,7 +17,7 @@ declare global {
 }
 
 async function open(page: Page, query = ''): Promise<void> {
-  await page.goto(`/dev/piece.html?piece=ruin&t=1${query}`);
+  await page.goto(`/dev/piece.html?t=1${query.includes('piece=') ? '' : '&piece=ruin'}${query}`);
   await page.waitForFunction(() => document.documentElement.dataset.ready);
   await page.evaluate(() => {
     const { world, stage, advance } = window.__piece!;
@@ -38,7 +38,7 @@ async function open(page: Page, query = ''): Promise<void> {
             .material;
           const data = material?.uniforms?.uShards?.value.image.data;
           if (!data || list.length) return;
-          for (let k = 12; k < data.length; k += 20) list.push(probe.toScreen(data[k]!, data[k + 1]!, data[k + 2]!));
+          for (let k = 12; k < data.length; k += 16) list.push(probe.toScreen(data[k]!, data[k + 1]!, data[k + 2]!));
         });
         return list;
       },
@@ -107,6 +107,26 @@ test('a palavra completa avisa uma vez, vai para o layout, acompanha a tela e se
   expect(await page.evaluate(() => window.probe.completed)).toBe(1);
 });
 
+test('a câmera dá a volta e a palavra fica onde está', async ({ page }) => {
+  await open(page, '&piece=infinite,water,ruin');
+  const far = await page.evaluate(() => {
+    const { world, advance } = window.__piece!;
+    window.probe.tapAll();
+    advance(6);
+    const before = window.probe.glow.map((g) => [...g]);
+    const moves: number[] = [];
+    // De lado, por trás, de cima, de perto e de volta.
+    for (const [dx, dy, zoom] of [[0.4, 0, 0], [0.7, 0, 0], [0, 1, 0], [0, -0.7, 8]] as const) {
+      world.space.orbit(dx, dy);
+      world.space.zoom(zoom);
+      advance(1);
+      moves.push(Math.max(...window.probe.glow.map((g, i) => Math.hypot(g[0]! - before[i]![0]!, g[2]! - before[i]![2]!))));
+    }
+    return moves;
+  });
+  expect(Math.max(...far)).toBeLessThan(0.2);
+});
+
 test('montada, a palavra não mostra onde foi cortada', async ({ page }) => {
   await open(page, '&audio=silent');
   // Cortes diferentes, mesma palavra: qualquer fresta apareceria como diferença entre as sementes.
@@ -120,9 +140,7 @@ test('montada, a palavra não mostra onde foi cortada', async ({ page }) => {
         child.traverse((node) => {
           const { material } = node as { material?: { uniforms?: object } };
           if (!material) return;
-          const letters = !!material.uniforms && 'uAtlas' in material.uniforms;
-          node.visible = letters; // sem o halo, que acompanha os cacos
-          ours ||= letters;
+          ours ||= !!material.uniforms && 'uShards' in material.uniforms;
         });
         child.visible = ours;
       }
@@ -136,9 +154,9 @@ test('montada, a palavra não mostra onde foi cortada', async ({ page }) => {
     };
     const shots = [1, 2, 3].map(shoot);
     const width = gl.drawingBufferWidth;
-    // Só o miolo da letra: no contorno, a suavização muda um pouco com a triangulação.
+    // Só o miolo das faces: nas quinas, a ordem em que as linhas se cruzam muda com o corte. O fundo é branco.
     const inside = (s: Uint8Array, i: number) => {
-      for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) if (s[i + (y * width + x) * 4]! > 130) return false;
+      for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) if (s[i + (y * width + x) * 4]! > 40) return false;
       return true;
     };
     let letters = 0;
@@ -151,6 +169,7 @@ test('montada, a palavra não mostra onde foi cortada', async ({ page }) => {
     }
     return { letters, changed };
   });
+  console.log(JSON.stringify(different));
   expect(different.letters).toBeGreaterThan(8000);
   expect(different.changed).toBeLessThan(different.letters * 0.001);
 });
