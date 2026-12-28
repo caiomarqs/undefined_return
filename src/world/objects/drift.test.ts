@@ -348,22 +348,28 @@ describe('com a câmera solta', () => {
     s.step(2);
     const before = places(s);
     const heights = s.meshes.map((mesh) => mesh.position.y);
-    for (const [x, y, z] of [[70, 20, -10], [0, 90, -9], [-20, 12, -70], [4, 6, 6]] as const) {
-      walk(s, x, y, z);
-      s.step(8);
+    // Meia volta, de cima, bem perto e de volta, com a câmera de verdade.
+    for (const [dx, dy, zoom] of [[0.8, 0, 0], [0, 1, 0], [0.6, -0.6, 9], [-0.5, 0.2, -14]] as const) {
+      s.space.orbit(dx, dy);
+      s.space.zoom(zoom);
+      s.step(5);
+      s.meshes.forEach((mesh, i) => expect(Math.abs(mesh.position.y - heights[i]!)).toBeLessThan(6));
     }
     places(s).forEach(([x, z], i) => expect(Math.hypot(x! - before[i]![0]!, z! - before[i]![1]!)).toBeLessThan(0.5));
-    s.meshes.forEach((mesh, i) => expect(Math.abs(mesh.position.y - heights[i]!)).toBeLessThan(6));
   });
 
-  it('girar o celular com a câmera solta também não os tira do lugar', () => {
+  it('girar o celular com a câmera solta também não os tira do lugar, e eles se arrumam quando ela volta', () => {
     const s = setup(1440, 900, 2);
     s.step(2);
+    s.space.orbit(0.4, 0.2);
+    s.step(3);
     const before = places(s);
     s.resize(390, 844);
-    walk(s, 70, 30, -10);
     s.step(10);
     places(s).forEach(([x, z], i) => expect(Math.hypot(x! - before[i]![0]!, z! - before[i]![1]!)).toBeLessThan(0.5));
+    s.space.recenter();
+    s.step(14);
+    for (const mesh of s.meshes) expect(problems(s, outline(s, mesh))).toEqual([]);
   });
 
   for (const [name, eye] of Object.entries({ 'de lado': [60, 22, -10], 'por trás': [-10, 20, -75], 'de cima': [0, 80, -9] } as const)) {

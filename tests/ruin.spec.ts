@@ -17,7 +17,7 @@ declare global {
 }
 
 async function open(page: Page, query = ''): Promise<void> {
-  await page.goto(`/dev/piece.html?piece=ruin&t=1${query}`);
+  await page.goto(`/dev/piece.html?t=1${query.includes('piece=') ? '' : '&piece=ruin'}${query}`);
   await page.waitForFunction(() => document.documentElement.dataset.ready);
   await page.evaluate(() => {
     const { world, stage, advance } = window.__piece!;
@@ -105,6 +105,26 @@ test('a palavra completa avisa uma vez, vai para o layout, acompanha a tela e se
   await page.evaluate(() => window.__piece!.advance(8));
   expect(await page.evaluate(() => window.__piece!.world.letters.assembledCount)).toBe(0);
   expect(await page.evaluate(() => window.probe.completed)).toBe(1);
+});
+
+test('a câmera dá a volta e a palavra fica onde está', async ({ page }) => {
+  await open(page, '&piece=infinite,water,ruin');
+  const far = await page.evaluate(() => {
+    const { world, advance } = window.__piece!;
+    window.probe.tapAll();
+    advance(6);
+    const before = window.probe.glow.map((g) => [...g]);
+    const moves: number[] = [];
+    // De lado, por trás, de cima, de perto e de volta.
+    for (const [dx, dy, zoom] of [[0.4, 0, 0], [0.7, 0, 0], [0, 1, 0], [0, -0.7, 8]] as const) {
+      world.space.orbit(dx, dy);
+      world.space.zoom(zoom);
+      advance(1);
+      moves.push(Math.max(...window.probe.glow.map((g, i) => Math.hypot(g[0]! - before[i]![0]!, g[2]! - before[i]![2]!))));
+    }
+    return moves;
+  });
+  expect(Math.max(...far)).toBeLessThan(0.2);
 });
 
 test('montada, a palavra não mostra onde foi cortada', async ({ page }) => {

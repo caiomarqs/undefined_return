@@ -579,9 +579,10 @@ export const createLetters: CreateLetters = (ctx, font) => {
     return mark;
   };
   const settle = (first: boolean) => {
-    layoutMark = markOf();
-    // O traço da pessoa se encaixa na tela em que o mundo nasceu. Vista de outro lado, a ruína fica onde está.
+    // O traço da pessoa se encaixa na tela em que o mundo nasceu. Vista de outro lado, a ruína fica onde está,
+    // e só se arruma para uma tela nova quando a câmera volta.
     if (!first && !isFramed(camera, layout)) return;
+    layoutMark = markOf();
     const homes = arrange(gesture.spots, layout, camera);
     homes.forEach((home, i) => {
       const letter = letters[i]!;
@@ -730,6 +731,34 @@ export const createLetters: CreateLetters = (ctx, font) => {
     }
   };
 
+  const pick = (clientX: number, clientY: number): number => {
+    const box = renderer.domElement.getBoundingClientRect();
+    const perUnit = box.height / 2 / Math.tan((camera.fov * Math.PI) / 360);
+    // De frente as letras estão espalhadas pela tela. De lado ou de cima elas se cobrem, e aí a da frente leva vantagem.
+    const spread = isFramed(camera, layout);
+    let best = -1;
+    let bestScore = Infinity;
+    for (let k = 0; k < pieces.length; k++) {
+      const at = k * TEXELS * 4 + 12;
+      point.set(data[at]!, data[at + 1]!, data[at + 2]!).applyMatrix4(camera.matrixWorldInverse);
+      const depth = -point.z;
+      if (depth < 1) continue;
+      const radius = (data[at + 3]! * 0.75 * perUnit) / depth;
+      point.applyMatrix4(camera.projectionMatrix);
+      const x = box.left + ((point.x + 1) / 2) * box.width;
+      const y = box.top + ((1 - point.y) / 2) * box.height;
+      const distance = Math.hypot(clientX - x, clientY - y);
+      if (distance - radius > FINGER) continue;
+      // Dentro de vários cacos, ganha o de centro mais perto; fora de todos, o de borda mais perto.
+      const score = (Math.max(0, distance - radius) * 10 + distance) * (spread ? 1 : depth);
+      if (score < bestScore) {
+        bestScore = score;
+        best = pieces[k]!.letter;
+      }
+    }
+    return best;
+  };
+
   return {
     params,
     count: COUNT,
@@ -744,9 +773,13 @@ export const createLetters: CreateLetters = (ctx, font) => {
       ray.copy(at).sub(eye);
       const reach = ray.length() || 1;
       ray.divideScalar(reach);
-      let touched: Letter | null = null;
+      // A mesma letra que o dedo pegaria: senão, tocar numa poderia montar só a vizinha.
+      point.copy(at).project(camera);
+      const box = renderer.domElement.getBoundingClientRect();
+      const under = pick(box.left + ((point.x + 1) / 2) * box.width, box.top + ((1 - point.y) / 2) * box.height);
+      let touched: Letter | null = letters[under] ?? null;
       let nearest = Infinity;
-      letters.forEach((letter) => {
+      if (!touched) letters.forEach((letter) => {
         const { scale } = letter;
         point.set(letter.x, letter.lift + letter.tall * scale * 0.6, letter.z).sub(eye);
         const along = clamp(point.dot(ray), 0, reach);
@@ -763,32 +796,7 @@ export const createLetters: CreateLetters = (ctx, font) => {
       }
     },
 
-    pick(clientX, clientY) {
-      const box = renderer.domElement.getBoundingClientRect();
-      const perUnit = box.height / 2 / Math.tan((camera.fov * Math.PI) / 360);
-      let best = -1;
-      let bestScore = Infinity;
-      for (let k = 0; k < pieces.length; k++) {
-        const at = k * TEXELS * 4 + 12;
-        point.set(data[at]!, data[at + 1]!, data[at + 2]!).applyMatrix4(camera.matrixWorldInverse);
-        const depth = -point.z;
-        if (depth < 1) continue;
-        const radius = (data[at + 3]! * 0.75 * perUnit) / depth;
-        point.applyMatrix4(camera.projectionMatrix);
-        const x = box.left + ((point.x + 1) / 2) * box.width;
-        const y = box.top + ((1 - point.y) / 2) * box.height;
-        const distance = Math.hypot(clientX - x, clientY - y);
-        if (distance - radius > FINGER) continue;
-        // Dentro de vários cacos, ganha o de centro mais perto; fora de todos, o de borda mais perto.
-        // Medido no mundo, e não na tela: vistas de lado, as letras se cobrem, e vale a da frente.
-        const score = (Math.max(0, distance - radius) * 10 + distance) * depth;
-        if (score < bestScore) {
-          bestScore = score;
-          best = pieces[k]!.letter;
-        }
-      }
-      return best;
-    },
+    pick,
     dragStart(i) {
       const letter = letters[i];
       if (!letter) return;

@@ -36,6 +36,8 @@ const MIN_LENGTH = 7;
 const STUB = 9;
 /** Linhas do feixe, do meio (0) às bordas (-1 e 1). */
 const LINES = [-1, -0.5, 0, 0.5, 1] as const;
+/** As duas metades do leito, um pouco mais largo que as linhas. */
+const BED = [[-1.3, 0], [0, 1.3]] as const;
 
 /** Passado da música que escorre pelo traço. */
 const HISTORY = 128;
@@ -352,7 +354,15 @@ export function traceGesture(points: readonly GesturePoint[], layout: Layout, ca
 // ---------------------------------------------------------------------------
 // Desenho
 
+/** Cada linha do feixe começa e acaba num ponto, em degraus. O leito acompanha. */
+const WITHIN = /* glsl */ `
+  float within(float v, float walked, float total) {
+    return step(abs(v) * min(5.0, total * 0.2), walked) * step(abs(v) * min(8.0, total * 0.25), total - walked);
+  }
+`;
+
 const VERTEX = /* glsl */ `
+  ${WITHIN}
   uniform highp sampler2D uShape;
   uniform highp sampler2D uSea;
   uniform highp sampler2D uPast;
@@ -376,6 +386,8 @@ const VERTEX = /* glsl */ `
   varying float vTone;
   varying float vLoud;
   varying float vAlpha;
+  // leito: distância do meio, quanto já andou, comprimento, 1 se é leito
+  varying vec4 vBed;
 
   struct River {
     vec3 place;
@@ -463,6 +475,13 @@ const VERTEX = /* glsl */ `
     River r = river(gl_InstanceID, row, v);
     float walked = r.along - rows.y;
     vec4 p = above(r.place, r.sky, rows.z);
+    vBed = vec4(v, walked, stroke.x, 0.0);
+    if (position.z == 0.0) {
+      vBed.w = 1.0;
+      vAlpha = alive(stroke, walked) * (1.0 - r.sky);
+      gl_Position = p;
+      return;
+    }
     vec4 q = above(river(gl_InstanceID, last ? row - 1 : row + 1, v).place, r.sky, rows.z);
     // Direção na tela, sem dividir por w: vale também para quem está atrás da câmera.
     vec2 along = (q.xy * p.w - p.xy * q.w) * uView * (last ? -1.0 : 1.0);
@@ -473,13 +492,12 @@ const VERTEX = /* glsl */ `
     vec4 s = projectionMatrix * vec4(mat3(viewMatrix) * r.side * r.reach * 0.5, 0.0);
     float gap = abs(dot((s.xy * p.w - p.xy * s.w) / max(p.w * p.w, 1e-3) * uView, across)) / uRatio;
     float edge = abs(v);
-    // Cada linha começa e acaba num ponto: em degraus, como um feixe cortado.
-    float inside = step(edge * min(5.0, stroke.x * 0.2), walked) * step(edge * min(8.0, stroke.x * 0.25), stroke.x - walked);
+    float inside = within(v, walked, stroke.x);
 
     vLoud = heard(walked, stroke.x, r.tone);
     vAlong = r.along;
     vPhase = rows.w + v * 0.77;
-    vTone = mix(0.4, 0.12, edge) + 0.34 * vLoud + stroke.w * exp(-(stroke.x - walked) * 0.25);
+    vTone = mix(0.5, 0.3, edge) + 0.3 * vLoud + stroke.w * exp(-(stroke.x - walked) * 0.25);
     vAlpha = alive(stroke, walked) * inside * mix(1.0, smoothstep(1.6, 4.0, gap), smoothstep(0.0, 0.4, edge));
     float half_ = max(0.5, uLine * uRatio * 0.5 * (edge < 0.25 ? 1.35 : 1.0) * (1.0 + 0.35 * min(vLoud, 1.0)));
     p.xy += across * position.z * (half_ + 1.0) / uView * p.w;
@@ -496,6 +514,9 @@ const FRAGMENT = /* glsl */ `
   varying float vTone;
   varying float vLoud;
   varying float vAlpha;
+  varying vec4 vBed;
+  uniform vec3 uGround;
+  ${WITHIN}
   ${RAMP}
   ${LINE_FRAGMENT}
 
@@ -506,6 +527,12 @@ const FRAGMENT = /* glsl */ `
   }
 
   void main() {
+    if (vBed.w > 0.5) {
+      // Chapado e opaco: por baixo do feixe, as linhas do mar ficam escondidas.
+      gl_FragColor = vec4(uGround, vAlpha * within(vBed.x, vBed.y, vBed.z));
+      #include <colorspace_fragment>
+      return;
+    }
     float light = pulse(32.0, 1.5, 3.5) + 0.6 * pulse(16.0, 1.0, 1.6);
     float tone = vTone + light * (0.34 + 0.8 * vLoud);
     float cover = lineCover() * vAlpha * min(1.0, uGlow * (0.8 + tone));
@@ -554,7 +581,7 @@ export const createDrawing: CreateDrawing = (ctx) => {
   const params = {
     glow: 1,
     width: 3.2,
-    lineWidth: 1.2,
+    lineWidth: 1.5,
     speed: 9,
     reaction: 1,
     push: 1,
@@ -588,6 +615,7 @@ export const createDrawing: CreateDrawing = (ctx) => {
   const rows = Array.from({ length: SLOTS }, () => new Vector4(0, 0, 1, rng.next()));
   const uniforms = {
     ...lineUniforms(),
+    uGround: { value: space.horizonColor },
     uShape: { value: shapeTexture },
     uSea: { value: seaTexture },
     uPast: { value: pastTexture },
@@ -606,12 +634,20 @@ export const createDrawing: CreateDrawing = (ctx) => {
   };
 
   const bundle = new InstancedBufferGeometry();
-  const grid = new Float32Array(ROWS * LINES.length * 2 * 3);
-  const index = new Uint16Array((ROWS - 1) * LINES.length * 6);
+  const grid = new Float32Array(ROWS * (LINES.length + BED.length) * 2 * 3);
+  const index = new Uint16Array((ROWS - 1) * (LINES.length + BED.length) * 6);
   let q = 0;
-  LINES.forEach((v, k) => {
+  // O leito vem antes das linhas no mesmo desenho: onde dois traços se cruzam, um passa por cima do outro inteiro.
+  BED.forEach(([left, right], k) => {
     for (let r = 0; r < ROWS; r++) {
       const at = (k * ROWS + r) * 2;
+      grid.set([left, r, 0, right, r, 0], at * 3);
+      if (r < ROWS - 1) for (const n of [at, at + 2, at + 1, at + 1, at + 2, at + 3]) index[q++] = n;
+    }
+  });
+  LINES.forEach((v, k) => {
+    for (let r = 0; r < ROWS; r++) {
+      const at = ((BED.length + k) * ROWS + r) * 2;
       grid.set([v, r, -1, v, r, 1], at * 3);
       if (r < ROWS - 1) for (const n of [at, at + 2, at + 1, at + 1, at + 2, at + 3]) index[q++] = n;
     }
@@ -712,9 +748,9 @@ export const createDrawing: CreateDrawing = (ctx) => {
   };
   let origin: Stroke | null = null;
   const layGesture = () => {
-    marked = markOf();
     // Se a pessoa está em outro ponto de vista, o traço fica onde está, com as letras que nasceram nele.
     if (origin && !isFramed(camera, space.layout)) return;
+    marked = markOf();
     const nodes = traceGesture(gesture.points, space.layout, camera);
     if (!nodes.length) return;
     if (!origin) {

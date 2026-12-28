@@ -773,7 +773,8 @@ export const createObjects: CreateObjects = ({ scene, camera, renderer, rng: roo
     update({ dt, time, audio }) {
       renderer.getSize(size);
       const now = markOf();
-      if (now !== mark) {
+      // Tela nova com a câmera longe do começo: ficam onde estão, e se arrumam quando ela volta.
+      if (now !== mark && isFramed(camera, layout)) {
         mark = now;
         soon = 0.3;
         later = 6;
