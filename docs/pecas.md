@@ -45,7 +45,7 @@ O primeiro mundo é **água + infinito + ruína + queda ao contrário**.
 
 | Lei | Estado | O que é | Tocar | Arrastar | Desenhar | Som |
 |---|---|---|---|---|---|---|
-| Queda ao contrário | feito | o que deveria cair, sobe | solta um respingo de gotas no ponto | objeto solto no ar cai para cima | a definir | mais gotas na batida, mais brilho nos agudos |
+| Queda ao contrário | feito | o que deveria cair, sobe; vale só para os objetos | nada | objeto solto no ar cai para cima | nada | nada |
 | Tempo tímido | plano | tudo para enquanto você se mexe | a definir | a definir | a definir | a definir |
 | Som sólido | plano | a música deixa rastros que ficam | a definir | a definir | a definir | a definir |
 
@@ -58,11 +58,11 @@ O primeiro mundo é **água + infinito + ruína + queda ao contrário**.
 
 ## Em aberto
 
-- **Queda ao contrário:** a chuva sobe o tempo todo e quase não parece reagir a nada. Decidir se ela fica só como resposta ao toque, mais rala ou sai.
-- **Som:** o mar não reage mais. Decidir se as letras, a chuva, os objetos e o traço continuam reagindo.
+- **Som:** o mar não reage mais. Decidir se as letras, os objetos e o traço continuam reagindo.
 - Espaços, letras e leis nasceram só com descrição. As células "a definir" precisam ser preenchidas antes de cada peça ser construída.
 
 ## Decisões
 
 - 2026-12-27: primeiro mundo é água + infinito + ruína + queda ao contrário.
 - 2026-12-28: o mar é desenhado em linhas paralelas e não reage ao som.
+- 2026-12-28: a chuva que subia do mar saiu. A queda ao contrário fica só no comportamento dos objetos.
