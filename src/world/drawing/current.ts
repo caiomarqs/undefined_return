@@ -662,7 +662,7 @@ export const createDrawing: CreateDrawing = (ctx) => {
   );
   keepWidth(lines, uniforms);
   lines.frustumCulled = false;
-  // Antes das outras linhas: as letras e a chuva passam por cima.
+  // Antes das outras linhas: as letras passam por cima.
   lines.renderOrder = -1;
   const root = new Group();
   root.name = 'current';
