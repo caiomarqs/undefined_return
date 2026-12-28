@@ -81,12 +81,11 @@ describe('forma do mar', () => {
     }
   });
 
-  it('entre os vértices, a malha erra até 0,3 no mar mais bravo, com grave e anel, e não depende da câmera', { timeout: 60_000 }, () => {
+  it('entre os vértices, a malha erra até 0,3 no mar mais bravo, com anel, e não depende da câmera', { timeout: 60_000 }, () => {
     for (let seed = 1; seed <= 8; seed++) {
       const { matter, scene, camera, levels, run } = setup({ seed, energy: 1 });
       const { geometry } = scene.getObjectByName('water') as Mesh;
       const { version } = geometry.getAttribute('position') as BufferAttribute;
-      levels.bass = 1;
       run(3);
       matter.tap(new Vector3(-20, 0, 0), 1);
       camera.position.set(-90, 60, -80);
@@ -148,37 +147,21 @@ describe('forma do mar', () => {
 });
 
 describe('música', () => {
-  it('o grave aumenta as ondas, sem tranco', () => {
+  it('o som não mexe no mar: nem o grave nem a batida', () => {
     const quiet = setup();
     const loud = setup();
-    quiet.run(3);
-    loud.run(3);
     loud.levels.playing = true;
     loud.levels.bass = 1;
-    // A pancada chega inteira de um quadro para o outro. A altura não pode acompanhar o degrau.
-    let last = loud.matter.heightAt(0, 0);
-    let jump = 0;
-    let usual = 0;
-    let before = quiet.matter.heightAt(0, 0);
-    for (let i = 0; i < 240; i++) {
+    loud.levels.beat = 1;
+    for (let i = 0; i < 120; i++) {
       quiet.run(1 / 60);
       loud.run(1 / 60);
-      jump = Math.max(jump, Math.abs(loud.matter.heightAt(0, 0) - last));
-      usual = Math.max(usual, Math.abs(quiet.matter.heightAt(0, 0) - before));
-      last = loud.matter.heightAt(0, 0);
-      before = quiet.matter.heightAt(0, 0);
+      loud.levels.beat = i % 30 === 0 ? 1 : 0;
+      expect(loud.matter.heightAt(10, 0)).toBe(quiet.matter.heightAt(10, 0));
     }
-    expect(jump).toBeLessThan(usual * 2);
-    expect(range(loud.matter)).toBeGreaterThan(range(quiet.matter) * 1.4);
-  });
-
-  it('com movimento reduzido, o grave não mexe no mar', () => {
-    const quiet = setup({ reducedMotion: true });
-    const loud = setup({ reducedMotion: true });
-    loud.levels.bass = 1;
-    quiet.run(2);
-    loud.run(2);
-    expect(loud.matter.heightAt(10, 0)).toBe(quiet.matter.heightAt(10, 0));
+    // Nem as linhas: tudo que o desenho recebe é igual com e sem som.
+    const drawn = (scene: Scene) => JSON.stringify(((scene.getObjectByName('water') as Mesh).material as ShaderMaterial).uniforms);
+    expect(drawn(loud.scene)).toBe(drawn(quiet.scene));
   });
 });
 
@@ -301,44 +284,6 @@ describe('raycast', () => {
 
 describe('linhas', () => {
   const uniforms = (scene: Scene) => ((scene.getObjectByName('water') as Mesh).material as ShaderMaterial).uniforms;
-
-  it('o desenho troca por um número, sem recompilar', () => {
-    const { matter, scene, run } = setup();
-    const { material } = scene.getObjectByName('water') as Mesh;
-    const { version } = material as ShaderMaterial;
-    for (const pattern of [0, 1, 2]) {
-      matter.params!.pattern = pattern;
-      run(1 / 60);
-      expect(uniforms(scene).uPattern!.value).toBe(pattern);
-    }
-    expect((scene.getObjectByName('water') as Mesh).material).toBe(material);
-    expect((material as ShaderMaterial).version).toBe(version);
-  });
-
-  it('cada batida solta um pulso, que se afasta e some; com movimento reduzido, nenhum', () => {
-    const live = (scene: Scene) => {
-      const pulses = uniforms(scene).uPulses!.value as Float32Array;
-      return [0, 1, 2].flatMap((i) => (pulses[i * 2 + 1]! > 0 ? [pulses[i * 2]!] : []));
-    };
-    const { scene, levels, run } = setup();
-    levels.beat = 1;
-    run(0.1);
-    levels.beat = 0;
-    expect(live(scene)).toHaveLength(1);
-    const early = live(scene)[0]!;
-    run(0.4);
-    expect(live(scene)[0]).toBeGreaterThan(early + 20);
-    levels.beat = 1;
-    run(0.1);
-    expect(live(scene)).toHaveLength(2);
-    run(4);
-    expect(live(scene)).toHaveLength(0);
-
-    const still = setup({ reducedMotion: true });
-    still.levels.beat = 1;
-    still.run(0.1);
-    expect(live(still.scene)).toHaveLength(0);
-  });
 
   it('os perfis se viram para ficar atravessados a quem olha', () => {
     const { camera, scene, run } = setup();

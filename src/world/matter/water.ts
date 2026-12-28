@@ -6,7 +6,6 @@ import { disposeTree } from '../../core/dispose';
 
 const WAVES = 6;
 const RINGS = 8;
-const PULSES = 3;
 const LIGHTS = 16;
 const TAU = Math.PI * 2;
 
@@ -198,17 +197,14 @@ void main() {
     vec3 away = uLights[i].xyz - vWorld;
     vGlow += uLights[i].w * exp(-dot(away.xz, away.xz) / 70.0) / (1.0 + away.y * away.y / 150.0);
   }
-  // Sozinha, acende as linhas até perto da cor de ação, que fica para a batida e o toque.
+  // Sozinha, acende as linhas até perto da cor de ação, que fica para o toque.
   vGlow = 0.6 * (1.0 - exp(-1.2 * vGlow * uGlow));
   gl_Position = projectionMatrix * viewMatrix * vec4(vWorld, 1.0);
 }
 `;
 
 const FRAGMENT = /* glsl */ `
-uniform int uPattern;
-uniform float uLevel, uPixel, uWidth, uDensity, uReach, uLight, uTurn, uCeiling, uShear;
-uniform vec2 uPulses[${PULSES}];
-uniform vec2 uHeart;
+uniform float uPixel, uWidth, uDensity, uReach, uLight, uTurn, uCeiling, uShear;
 uniform vec3 uFill, uStructure, uForm, uAction;
 varying vec3 vWorld;
 varying float vGlow, vFacing;
@@ -230,52 +226,12 @@ float stroke(float f, float px) {
 
 float slopeOf(float f) { return length(vec2(dFdx(f), dFdy(f))); }
 
-// x: quanto a linha aparece. y: de 0, estrutura, a 0.5, forma.
-vec2 over(vec2 under, float cover, float tone) {
-  return vec2(max(under.x, cover), mix(under.y, tone, cover));
-}
-
-// Curvas de nível. A escala se refina de perto e rareia ao longe, como a de um mapa: a cada 4 linhas, uma mestra.
-// lod inteiro muda de escala; no caminho, as linhas menores se apagam e a mestra vira comum.
-vec2 contours(float f, float px, float foot) {
-  float lod = max(-1.0, 0.5 * log2(foot * 4.0));
-  float size = exp2(-2.0 * floor(lod));
-  float t = smoothstep(0.35, 1.0, fract(lod));
-  vec2 ink = vec2(stroke(f * size, px * size) * (1.0 - t), 0.0);
-  ink = over(ink, stroke(f * size / 4.0, px * size / 4.0), 0.5 * (1.0 - t));
-  return over(ink, stroke(f * size / 16.0, px * size / 16.0), 0.5);
-}
-
 // Perfis paralelos: linhas iguais entre si. Ao longe, somem uma sim, outra não.
 float profiles(float f, float foot) {
   float lod = max(-1.0, log2(foot * 3.5));
   float size = exp2(-floor(lod));
   float px = slopeOf(f) * size;
   return max(stroke(f * size, px) * (1.0 - smoothstep(0.35, 1.0, fract(lod))), stroke(f * size / 2.0, px / 2.0));
-}
-
-// Trilhas: o mar em células, e uma linha só onde a altura muda de degrau entre duas vizinhas.
-vec2 traces(vec2 p, vec2 pace, float grow) {
-  float size = 1.6 / uDensity * grow, unit = uLevel * grow;
-  vec2 q = p / size;
-  vec2 px = pace / size;
-  vec2 cell = floor(q);
-  vec2 f = q - cell - 0.5;
-  float here = seaHeight((cell + 0.5) * size) / unit;
-  vec2 ink = vec2(0.0);
-  for (int i = 0; i < 2; i++) {
-    vec2 axis = i == 0 ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
-    float side = dot(f, axis);
-    float next = seaHeight((cell + 0.5 + axis * sign(side)) * size) / unit;
-    float top = max(here, next), low = min(here, next), level = floor(top);
-    // Quem mal passou do degrau aparece aos poucos: a linha troca de lugar sem piscar.
-    float sure = level > low ? smoothstep(0.0, 0.04, min(top - level, level - low)) : 0.0;
-    float away = (0.5 - abs(side)) / dot(px, axis);
-    float cover = clamp(uWidth * 0.5 + 0.5 - away, 0.0, 1.0) * sure;
-    ink = over(ink, cover, mod(level, 3.0) == 0.0 ? 0.5 : 0.0);
-  }
-  ink.x *= 1.0 - smoothstep(0.2, 0.5, max(px.x, px.y) * uWidth);
-  return ink;
 }
 
 // As três intensidades: 0 estrutura, 0.5 forma, 1 ação.
@@ -290,37 +246,18 @@ void main() {
   // Tamanho do pixel deitado no mar liso: muda devagar, e a escala das linhas muda com ele, não com cada onda.
   float foot = uDensity * uPixel * dist / max(eye.y / dist, 0.03);
 
-  vec2 ink;
-  if (uPattern == 0) {
-    float f = seaHeight(p) / uLevel;
-    ink = contours(f, slopeOf(f), foot);
-  } else if (uPattern == 1) {
-    // Cada linha se desloca com a altura, como a agulha de um registrador: assim o perfil também se lê de cima.
-    float y = seaHeight(p);
-    vec2 f = (p + y * uShear) / 2.0 * uDensity;
-    float cover = mix(profiles(f.y, foot), profiles(f.x, foot), uTurn);
-    ink = vec2(cover, 0.5 * smoothstep(-0.5, 0.6, y / uCeiling));
-  } else {
-    // Ao longe, células e degraus dobram juntos. Só na passagem é preciso desenhar os dois tamanhos.
-    float lod = max(-1.0, log2(foot * 7.0)), t = smoothstep(0.7, 1.0, fract(lod));
-    // Medido fora do if: lá dentro, a placa de vídeo não garante as derivadas.
-    vec2 pace = vec2(slopeOf(p.x), slopeOf(p.y));
-    ink = traces(p, pace, exp2(floor(lod)));
-    if (t > 0.0) ink = mix(ink, traces(p, pace, exp2(floor(lod) + 1.0)), t);
-  }
+  // Cada linha se desloca com a altura, como a agulha de um registrador: assim o perfil também se lê de cima.
+  float y = seaHeight(p);
+  vec2 f = (p + y * uShear) / 2.0 * uDensity;
+  // x: quanto a linha aparece. y: de 0, estrutura, a 0.5, forma.
+  vec2 ink = vec2(mix(profiles(f.y, foot), profiles(f.x, foot), uTurn), 0.5 * smoothstep(-0.5, 0.6, y / uCeiling));
 
   float world = distance(p, CENTER);
   // Na quina de uma crista a face está de lado, e a linha viraria um pontilhado.
   ink.x *= (1.0 - smoothstep(uReach * 0.5, uReach, world)) * smoothstep(0.01, 0.05, vFacing);
 
-  // A batida sai da palavra e corre pelas linhas: frente nítida, cauda curta.
+  // As letras acesas clareiam as linhas em volta.
   float heat = vGlow;
-  float gone = distance(p, uHeart);
-  for (int i = 0; i < ${PULSES}; i++) {
-    float behind = uPulses[i].x - gone;
-    heat += uPulses[i].y * smoothstep(-1.5, 0.0, behind) * exp(-max(behind, 0.0) / 9.0);
-  }
-
   vec3 color = mix(uFill, ramp(ink.y + heat), min(1.0, ink.x * uLight * (1.0 + heat)));
 
   // O anel: um traço na frente da onda e dois atrás, cada um mais fraco. Enfraquecer é descer na escala de azuis.
@@ -389,20 +326,15 @@ export const createMatter: CreateMatter = ({ scene, camera, renderer, rng: root,
   const rng = root.fork('water');
   const sea = createSea(rng.fork('waves'), gesture.energy);
   const params = {
-    /** 0 curvas de nível, 1 perfis paralelos, 2 trilhas. */
-    pattern: 1,
     waveHeight: 1,
     waveSpeed: 1,
-    bassSwell: 0.6,
     lineWidth: 1.2,
     lineDensity: 1,
     lineLight: 1,
     letterGlow: 1,
-    beatPulse: 1,
     touchHeight: 1.7,
     worldSize: 210,
   };
-  const swell = sea.ceiling;
   /** Quanto a altura desloca os perfis. Num mar íngreme, menos, ou as linhas passariam umas por cima das outras. */
   let steepest = 0;
   for (let i = 0; i < WAVES; i++) steepest += sea.amplitudes[i]! * sea.waves[i * 4 + 2]!;
@@ -411,19 +343,13 @@ export const createMatter: CreateMatter = ({ scene, camera, renderer, rng: root,
   const daylight = 1 - 0.1 * Math.cos((hour / 24) * TAU);
 
   const lights = new Float32Array(LIGHTS * 4);
-  const pulses = new Float32Array(PULSES * 2);
-  const heart = new Vector2();
   const uniforms = {
     uWaves: { value: sea.waves },
     uAmplitudes: { value: sea.amplitudes },
     uRings: { value: sea.rings },
     uRingCount: { value: 0 },
     uLights: { value: lights },
-    uPulses: { value: pulses },
-    uHeart: { value: heart },
     uGlow: { value: 1 },
-    uPattern: { value: params.pattern },
-    uLevel: { value: 1 },
     uPixel: { value: 0.001 },
     uWidth: { value: 1 },
     uDensity: { value: 1 },
@@ -446,17 +372,13 @@ export const createMatter: CreateMatter = ({ scene, camera, renderer, rng: root,
 
   const buffer = new Vector2();
   const apply = () => {
-    const scale = params.waveHeight * upright * calm * (1 + params.bassSwell * bass);
-    sea.setScale(scale);
+    sea.setScale(params.waveHeight * upright * calm);
     renderer.getDrawingBufferSize(buffer);
     uniforms.uRingCount.value = sea.ringCount;
-    uniforms.uPattern.value = Math.round(params.pattern);
     uniforms.uPixel.value = (2 * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(1, buffer.y);
     // Nunca abaixo de um pixel de verdade: com a resolução reduzida, a linha afina e some aos pedaços.
     uniforms.uWidth.value = Math.max(1, params.lineWidth * renderer.getPixelRatio());
     uniforms.uDensity.value = params.lineDensity;
-    // Mais linhas num mar bravo, mas não na mesma proporção: a calma também precisa se ler.
-    uniforms.uLevel.value = (0.12 + 0.13 * swell * upright) / params.lineDensity;
     uniforms.uReach.value = params.worldSize;
     uniforms.uLight.value = params.lineLight * daylight;
     uniforms.uGlow.value = params.letterGlow;
@@ -466,29 +388,9 @@ export const createMatter: CreateMatter = ({ scene, camera, renderer, rng: root,
   /** Em tela em pé, ondas inteiras escondiam as letras. */
   const portrait = () => (camera.aspect < 1 ? 0.5 : 1);
   let upright = portrait();
-  let bass = 0;
-  let lastBeat = 0;
-  let sinceBeat = 1;
   let sideways = false;
   const calm = reducedMotion ? 0.6 : 1;
   apply();
-
-  /** Um pulso novo ocupa o lugar do que já foi mais longe. */
-  const pulse = (strength: number) => {
-    let slot = 0;
-    for (let i = 0; i < PULSES; i++) {
-      if (pulses[i * 2 + 1] === 0) {
-        slot = i;
-        break;
-      }
-      if (pulses[i * 2]! > pulses[slot * 2]!) slot = i;
-    }
-    pulses[slot * 2] = 0;
-    pulses[slot * 2 + 1] = strength;
-    heart.set(0, 0);
-    const layout = world.space?.layout;
-    if (layout?.length) for (const slot of layout) heart.y += slot.z / layout.length;
-  };
 
   const direction = new Vector3();
 
@@ -550,27 +452,10 @@ export const createMatter: CreateMatter = ({ scene, camera, renderer, rng: root,
       lights[i * 4 + 2] = z;
       lights[i * 4 + 3] = intensity;
     },
-    update({ dt, audio }) {
+    // O som não mexe no mar: ele responde ao gesto, ao toque e às letras.
+    update({ dt }) {
       sea.advance(dt, params.waveSpeed * (reducedMotion ? 0.4 : 1));
-
-      // Sobe em meio segundo e desce em dois: o mar respira com o grave, não treme com ele.
-      const target = reducedMotion ? 0 : Math.min(1, Math.max(0, audio.bass));
-      bass += (target - bass) * (1 - Math.exp(-dt / (target > bass ? 0.5 : 1.8)));
       upright += (portrait() - upright) * (1 - Math.exp(-dt / 0.4));
-
-      // A batida chega como um pico que decai. O pulso parte só na subida.
-      sinceBeat += dt;
-      if (!reducedMotion && audio.beat - lastBeat > 0.12 && sinceBeat > 0.2) {
-        pulse(Math.min(1, audio.beat) * params.beatPulse);
-        sinceBeat = 0;
-      }
-      lastBeat = audio.beat;
-      for (let i = 0; i < PULSES; i++) {
-        if (pulses[i * 2 + 1] === 0) continue;
-        pulses[i * 2]! += 95 * dt;
-        pulses[i * 2 + 1]! *= Math.exp(-dt / 1.1);
-        if (pulses[i * 2]! > params.worldSize * 1.3) pulses[i * 2 + 1] = 0;
-      }
 
       // Os perfis correm sempre atravessados em relação a quem olha. Viram com folga, para não hesitar na diagonal.
       const e = camera.matrixWorld.elements;

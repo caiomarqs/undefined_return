@@ -29,7 +29,8 @@ test('sem céu desenhado: o fundo é o azul do shell, de qualquer ângulo e a qu
     expect(calls).toBe(0);
   }
   await page.goto('/');
-  expect(await page.evaluate(() => getComputedStyle(document.body).backgroundColor)).toBe('rgb(2, 62, 125)');
+  // O shell pinta a página no <html>; o body fica transparente por cima.
+  expect(await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor)).toBe('rgb(2, 62, 125)');
   expect(errors).toEqual([]);
 });
 

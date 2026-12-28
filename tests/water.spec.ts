@@ -157,63 +157,59 @@ test('leve: uma chamada, até 40 mil triângulos e nenhuma textura', async ({ pa
   expect(cost.textures).toBe(0);
 });
 
-for (const pattern of [0, 1, 2]) {
-  test(`desenho ${pattern}: o mundo termina no fundo chapado, e nada pisca de um quadro ao outro`, async ({ page }) => {
-    const errors = watchErrors(page);
-    await page.goto('/dev/piece.html?piece=infinite,water&seed=3&t=3&energy=1&audio=silent');
-    await page.waitForFunction(() => document.documentElement.dataset.ready);
-    const result = await page.evaluate((pattern) => {
-      const { stage, world, advance } = window.__piece!;
-      world.letters.dispose();
-      world.objects.dispose();
-      world.matter.params!.pattern = pattern;
-      const gl = stage.renderer.getContext();
-      const { drawingBufferWidth: w, drawingBufferHeight: h } = gl;
-      const shot = () => {
-        advance(1 / 60);
-        const pixels = new Uint8Array(w * h * 4);
-        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-        return pixels;
-      };
-      const odd = (pixels: Uint8Array, i: number) => pixels[i] !== 0x02 || pixels[i + 1] !== 0x3e || pixels[i + 2] !== 0x7d;
-      const views = [[0, 0, 0], [0.35, 0.15, 0], [0.2, 0.6, -2]].map(([dx, dy, zoom]) => {
-        world.space.orbit(dx!, dy!);
-        world.space.zoom(zoom!);
-        advance(2);
-        // Em câmera lenta, uma linha anda bem menos de um pixel. O que ainda acender e apagar entre dois quadros é cintilação.
-        world.matter.params!.waveSpeed = 0.1;
-        const [a, b, c] = [shot(), shot(), shot()];
-        world.matter.params!.waveSpeed = 1;
-        let blinks = 0;
-        let lit = 0;
-        let above = 0;
-        const horizon = stage.camera.position.clone();
-        stage.camera.getWorldDirection(horizon).setY(0).normalize().multiplyScalar(1e6).add(stage.camera.position);
-        const row = Math.round(((horizon.project(stage.camera).y + 1) / 2) * h);
-        for (let y = 0; y < h; y++) {
-          for (let x = 0; x < w; x++) {
-            const i = (y * w + x) * 4;
-            if (odd(b, i)) {
-              lit++;
-              if (y > row + 12) above++;
-            }
-            const [up, down] = [b[i + 1]! - a[i + 1]!, b[i + 1]! - c[i + 1]!];
-            if (up * down > 0 && Math.min(Math.abs(up), Math.abs(down)) > 45) blinks++;
+test('o mundo termina no fundo chapado, e nada pisca de um quadro ao outro', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto('/dev/piece.html?piece=infinite,water&seed=3&t=3&energy=1&audio=silent');
+  await page.waitForFunction(() => document.documentElement.dataset.ready);
+  const result = await page.evaluate(() => {
+    const { stage, world, advance } = window.__piece!;
+    world.letters.dispose();
+    world.objects.dispose();
+    const gl = stage.renderer.getContext();
+    const { drawingBufferWidth: w, drawingBufferHeight: h } = gl;
+    const shot = () => {
+      advance(1 / 60);
+      const pixels = new Uint8Array(w * h * 4);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return pixels;
+    };
+    const odd = (pixels: Uint8Array, i: number) => pixels[i] !== 0x02 || pixels[i + 1] !== 0x3e || pixels[i + 2] !== 0x7d;
+    const views = [[0, 0, 0], [0.35, 0.15, 0], [0.2, 0.6, -2]].map(([dx, dy, zoom]) => {
+      world.space.orbit(dx!, dy!);
+      world.space.zoom(zoom!);
+      advance(2);
+      // Em câmera lenta, uma linha anda bem menos de um pixel. O que ainda acender e apagar entre dois quadros é cintilação.
+      world.matter.params!.waveSpeed = 0.1;
+      const [a, b, c] = [shot(), shot(), shot()];
+      world.matter.params!.waveSpeed = 1;
+      let blinks = 0;
+      let lit = 0;
+      let above = 0;
+      const horizon = stage.camera.position.clone();
+      stage.camera.getWorldDirection(horizon).setY(0).normalize().multiplyScalar(1e6).add(stage.camera.position);
+      const row = Math.round(((horizon.project(stage.camera).y + 1) / 2) * h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          if (odd(b, i)) {
+            lit++;
+            if (y > row + 12) above++;
           }
+          const [up, down] = [b[i + 1]! - a[i + 1]!, b[i + 1]! - c[i + 1]!];
+          if (up * down > 0 && Math.min(Math.abs(up), Math.abs(down)) > 45) blinks++;
         }
-        return { lit: lit / (w * h), above, blinks: blinks / lit };
-      });
-      return views;
-    }, pattern);
-    console.log(pattern, JSON.stringify(result));
-    for (const { lit, above, blinks } of result) {
-      expect(lit).toBeGreaterThan(0.02);
-      expect(above).toBe(0);
-      expect(blinks).toBeLessThan(0.004);
-    }
-    expect(errors).toEqual([]);
+      }
+      return { lit: lit / (w * h), above, blinks: blinks / lit };
+    });
+    return views;
   });
-}
+  for (const { lit, above, blinks } of result) {
+    expect(lit).toBeGreaterThan(0.02);
+    expect(above).toBe(0);
+    expect(blinks).toBeLessThan(0.004);
+  }
+  expect(errors).toEqual([]);
+});
 
 test('as linhas em volta de uma letra acesa ficam mais claras, e o anel é um traço claro no lugar certo', async ({ page }) => {
   await page.goto('/dev/piece.html?piece=infinite,water&seed=3&t=3&energy=0.3&audio=silent&still=1');
