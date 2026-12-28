@@ -65,9 +65,6 @@ async function enter(gesture: Gesture, seed = newSeed()): Promise<void> {
     loaded,
     seaInRuins,
   );
-  // Temporário: compara os três desenhos do mar no preview (?sea=0, 1 ou 2). Sai quando um for escolhido.
-  const sea = new URLSearchParams(location.search).get('sea');
-  if (sea && /^[0-2]$/.test(sea) && world.matter.params) world.matter.params.pattern = Number(sea);
   actions = createActions({ element: canvas, world, onAction: () => {} });
   shell.setPhrase(copy.shell.phrase);
   shell.setHint(copy.world.hintTap);
