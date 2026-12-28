@@ -38,7 +38,7 @@ O primeiro mundo é **água + infinito + ruína + queda ao contrário**.
 | Chão | plano | gigantes, você anda sobre elas | a definir | a definir | a definir | a definir |
 | Chuva | plano | caem e se acumulam | a definir | a definir | a definir | a definir |
 | Criatura | plano | juntas formam um ser que te segue | a definir | a definir | a definir | a definir |
-| Ruína | feito | quebradas, e se remontam quando você toca | as letras perto do toque se remontam | a letra vai com o dedo e fica onde foi solta | a definir | nada |
+| Ruína | feito | quebradas, e se remontam quando você toca | a letra tocada e as vizinhas se remontam | a letra vai com o dedo e fica onde foi solta | a definir | cada letra acende com a sua faixa do som |
 | Multidão | plano | centenas pequenas, em cardume | a definir | a definir | a definir | a definir |
 
 ## Leis (3)
@@ -53,13 +53,13 @@ O primeiro mundo é **água + infinito + ruína + queda ao contrário**.
 
 | Parte | Tocar | Arrastar | Desenhar | Som |
 |---|---|---|---|---|
-| Objetos soltos (3 no primeiro mundo) | respondem ao toque | vão com o dedo; a correnteza os empurra | nada | a emenda brilha com o volume |
+| Objetos soltos (3 no primeiro mundo) | giram e afundam um pouco | vão com o dedo; a correnteza os empurra | nada | a emenda brilha com o volume |
 | Traço (a correnteza, no primeiro mundo) | nada | nada | é o próprio desenho | velocidade e brilho seguem a música |
 
 ## Em aberto
 
 - **Queda ao contrário:** a chuva sobe o tempo todo e quase não parece reagir a nada. Decidir se ela fica só como resposta ao toque, mais rala ou sai.
-- **Som:** o mar não reage mais. Decidir se a chuva, os objetos e o traço continuam reagindo.
+- **Som:** o mar não reage mais. Decidir se as letras, a chuva, os objetos e o traço continuam reagindo.
 - Espaços, letras e leis nasceram só com descrição. As células "a definir" precisam ser preenchidas antes de cada peça ser construída.
 
 ## Decisões
